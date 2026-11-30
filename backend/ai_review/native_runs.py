@@ -45,11 +45,6 @@ def migrate(connection):
         connection.execute("ALTER TABLE native_review_runs ADD COLUMN report_sha256 TEXT NOT NULL DEFAULT ''")
     if 'progress_epoch' not in columns:
         connection.execute('ALTER TABLE native_review_runs ADD COLUMN progress_epoch INTEGER')
-    # 升级前只收到了运行回执、没有采到 Docker 日志的 PR 也需要首次同步。
-    connection.execute('''INSERT OR IGNORE INTO native_progress_prs(repository,number)
-                          SELECT DISTINCT repository,number FROM native_review_runs''')
-    connection.execute('''INSERT OR IGNORE INTO pr_state(repository,number,generation,signature)
-                          SELECT DISTINCT repository,number,0,'[{},0,0,false]' FROM native_review_runs''')
 
 
 def pr_url(repo, number):

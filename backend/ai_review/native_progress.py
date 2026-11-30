@@ -331,9 +331,18 @@ class NativeProgress:
         self.store = publisher.store
 
     def refresh_pending(self):
+        from services.upgrade_maintenance import active
         with self.store.tx() as c:
+            if active():
+                return False
+            # 旧库可能只有运行回执。升级器核对完原表行数并解除维护后，再补进度记录。
+            c.execute('''INSERT OR IGNORE INTO native_progress_prs(repository,number)
+                         SELECT DISTINCT repository,number FROM native_review_runs''')
+            c.execute('''INSERT OR IGNORE INTO pr_state(repository,number,generation,signature)
+                         SELECT DISTINCT repository,number,0,'[{},0,0,false]' FROM native_review_runs''')
             c.execute("""UPDATE native_progress_prs SET next_at=0
                          WHERE json_extract(view,'$.state') IN ('running','publish_unknown')""")
+        return True
 
     def pending(self):
         with contextlib.closing(self.store.connect()) as c:

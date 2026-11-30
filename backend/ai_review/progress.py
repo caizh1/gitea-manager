@@ -372,7 +372,8 @@ def main():
                     continue
                 if refresh_needed:
                     sync.refresh_native()
-                    native.refresh_pending()
+                    if not native.refresh_pending():
+                        continue
                     refresh_needed = False
                 native_work = pool.map(lambda row: native.sync(**row), native.pending())
                 for _ in native_work:

@@ -173,5 +173,10 @@ class ReceiptTests(unittest.TestCase):
         with closing(upgraded.connect()) as c:
             self.assertEqual(c.execute('SELECT id,comment FROM native_review_runs').fetchone()[:], ('pr-agent-' + RUN, 6583))
             self.assertEqual(c.execute('SELECT COUNT(*) FROM jobs').fetchone()[0], 0)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM pr_state').fetchone()[0], 0)
+        with patch('services.upgrade_maintenance.active', return_value=True):
+            self.assertFalse(self.sync.refresh_pending())
+            self.assertEqual(self.sync.pending(), [])
+        self.assertTrue(self.sync.refresh_pending())
         self.assertIn({'repository': self.repo, 'number': PR}, self.sync.pending())
         self.assertIn('审查完成', self.summary())
