@@ -158,7 +158,8 @@ def configuration(state, manifest, root):
                'SECRET_KEY': state['secret_key'], 'INIT_PASSWORD': state['admin_password'], 'INTEGRATION_ENABLED': 'false',
                'TRUSTED_PROXY_HOSTS': 'frontend',
                'AI_REVIEW_DB': '/app/review/review.db', 'AI_REVIEW_HOST_POLICY_FILE': '/app/review/hosts.json',
-               'PR_AGENT_CHANNEL_DIR': '/app/pr-agent-channels',
+               'PR_AGENT_CHANNEL_DIR': '/app/pr-agent-channels', 'PR_AGENT_RUN_DIR': '/app/pr-agent-runs',
+               'AI_REVIEW_NATIVE_PROGRESS': '1',
                'AI_REVIEW_MASTER_KEY_FILE': '/run/secrets/review_master',
                'AI_REVIEW_AUTHORIZATION_URL': 'http://backend:5000/api/internal/authorization/check',
                'AI_REVIEW_AUTHORIZATION_TOKEN_FILE': '/run/secrets/access_authorization',
@@ -167,7 +168,7 @@ def configuration(state, manifest, root):
         mount = '/var/run/docker.sock:/var/run/docker.sock'
         services['backend'] = spec(images['backend']['tag'], environment=env,
             volumes=['manager-data:/app/data', 'diagnostic-data:/app/data/diagnostics', 'review-data:/app/review',
-                     'pr-agent-channels:/app/pr-agent-channels', mount,
+                     'pr-agent-channels:/app/pr-agent-channels', 'pr-agent-runs:/app/pr-agent-runs', mount,
                      f'{root}/state/ssh:/run/manager-ssh', f'{root}/state/runtime:/run/manager-runtime:ro',
                      f'{root}/state/diagnostics:/app/install-diagnostics:ro'], secrets=['review_master', 'access_authorization'])
         services['approval-view'] = spec(images['backend']['tag'],
@@ -218,12 +219,18 @@ def configuration(state, manifest, root):
                      '--host', '0.0.0.0', '--port', '5054'],
             environment={'LD_LIBRARY_PATH': '/opt/pr-agent-runtime/lib', 'HOME': '/tmp',
                          'TIKTOKEN_CACHE_DIR': '/opt/pr-agent-assets', 'LITELLM_LOCAL_MODEL_COST_MAP': 'True',
-                         'PYTHONDONTWRITEBYTECODE': '1'},
-            volumes=['pr-agent-channels:/app/pr-agent-channels:ro', 'review-data:/app/review-maintenance:ro'],
+                         'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONUNBUFFERED': '1', 'LOG_SANE': '0',
+                         'OTEL__IS_ENABLED': 'true', 'OTEL__EXPORTER_TYPE': 'console',
+                         'PR_AGENT_RUN_DIR': '/app/pr-agent-runs', 'OTEL__SERVICE_NAME': 'manager-pr-agent', 'OTEL__ENVIRONMENT': 'manager',
+                         'OTEL__INCLUDE_PR_URL': 'true', 'OTEL__INCLUDE_ERROR_DETAILS': 'false',
+                         'PUSH_OUTPUTS__ENABLE': 'true', 'PUSH_OUTPUTS__COMMANDS': 'review',
+                         'PUSH_OUTPUTS__CHANNELS': 'stdout', 'PR_REVIEWER__ENABLE_REVIEW_COVERAGE_FOOTER': 'true'},
+            volumes=['pr-agent-channels:/app/pr-agent-channels:ro', 'review-data:/app/review-maintenance:ro', 'pr-agent-runs:/app/pr-agent-runs'],
+            logging={'driver': 'local', 'options': {'max-size': '25m', 'max-file': '4'}},
             read_only=True, tmpfs=['/tmp:size=192m,mode=1777'], cap_drop=['ALL'],
             security_opt=['no-new-privileges:true'], mem_limit='2g')
         common['networks'] = {'review-execution': {'internal': True}}
-        common['volumes'] = {'manager-data': {}, 'review-data': {}, 'executor-data': {}, 'review-workspaces': {}, 'diagnostic-data': {}, 'pr-agent-channels': {}}
+        common['volumes'] = {'manager-data': {}, 'review-data': {}, 'executor-data': {}, 'review-workspaces': {}, 'diagnostic-data': {}, 'pr-agent-channels': {}, 'pr-agent-runs': {}}
         common['secrets'] = {'review_master': {'file': str(root / 'state/master.key')},
                              'review_executor': {'file': str(root / 'state/executor.token')},
                              'access_authorization': {'file': str(root / 'state/access-authorization.token')}}
@@ -234,7 +241,10 @@ def configuration(state, manifest, root):
                 parts = mount.split(':')
                 if parts[0] in common['volumes']:
                     mount = {'type': 'volume', 'source': parts[0], 'target': parts[1],
-                             'read_only': len(parts) > 2 and parts[2] == 'ro', 'volume': {'nocopy': True}}
+                             'read_only': len(parts) > 2 and parts[2] == 'ro'}
+                    # 空记录卷初装时继承容器中专用运行用户的目录权限。
+                    if parts[0] != 'pr-agent-runs':
+                        mount['volume'] = {'nocopy': True}
                 mounts.append(mount)
             if mounts:
                 service['volumes'] = mounts

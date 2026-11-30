@@ -1,7 +1,7 @@
 /* 固定状态载荷验证；使用 Node 标准库，无需下载浏览器插件或依赖。 */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parse, effectiveStatus, extractFragment } = require('../backend/ai_review/assets/progress.js');
+const { parse, effectiveStatus, extractFragment, hasReport } = require('../backend/ai_review/assets/progress.js');
 const identity = { id: 7, name: '合成/code', number: 1, path: '/gitea/合成/code/pulls/1' };
 const payload = { version: 1, repository_id: 7, repository: '合成/code', number: 1,
  job: 'a'.repeat(32), generation: 2, job_generation: 2, sequence: 3, head: 'b'.repeat(40), current_head: 'b'.repeat(40),
@@ -24,6 +24,19 @@ test('未知格式、异常计数和恶意结果链接不能展示', () => {
 });
 test('新提交覆盖旧完成状态，旧 Review 仍标记为历史', () => {
  assert.equal(effectiveStatus({ ...payload, status: 'succeeded' }, { state: 'open', head: { sha: 'c'.repeat(40) } }), 'outdated');
+});
+test('相同 SHA 再次推送或重新打开也使用当前 PR 状态', () => {
+ const native = parse(row({...payload, review_engine: 'pr_agent_native', native_epoch: 12,
+   native_partial: true, status: 'succeeded'}), identity, [9]);
+ assert.ok(native);
+ assert.equal(effectiveStatus(native, {state: 'open', head: {sha: payload.head}, epoch: 12}), 'partial');
+ assert.equal(effectiveStatus(native, {state: 'open', head: {sha: payload.head}, epoch: 13}), 'outdated');
+});
+
+test('只从当前仓库机器人的标准总览识别历史报告', () => {
+ const body = '## PR Reviewer Guide 🔍\n\n<!-- pr-agent:review:full -->\n\n合成报告';
+ assert.equal(hasReport([{user: {id: 9}, body}], [9]), true);
+ assert.equal(hasReport([{user: {id: 10}, body}], [9]), false);
 });
 test('浏览器能在同步器中断时自行识别过期 Worker 租约', () => {
  assert.equal(effectiveStatus(payload, { state: 'open', head: { sha: payload.head } }, 101), 'interrupted');
@@ -74,7 +87,8 @@ test('前台定时更新、后台暂停、返回立即刷新与失败提示', as
  vm.runInNewContext(fs.readFileSync(require.resolve('../backend/ai_review/assets/progress.js'), 'utf8'), context);
  const flush = () => new Promise(resolve => setImmediate(resolve));
  await flush(); assert.equal(requests, 1);
- assert.ok(elements.some(n => n.textContent.includes('状态更新暂时失败')));
+ assert.ok(elements.some(n => n.textContent === '暂时查不到本次审查结果'));
+ assert.deepEqual(elements.filter(n => n.tag !== 'header').map(n => n.tag), ['section', 'span']);
  assert.ok([...timers.values()].some(t => t.delay <= 5000 && t.delay > 4500));
  document.hidden = true; events.visibilitychange(); assert.equal(timers.size, 0);
  await flush(); assert.equal(requests, 1);

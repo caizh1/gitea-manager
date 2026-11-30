@@ -14,7 +14,7 @@ UPGRADE_REVIEW_LABEL = 'io.gitea-manager.review-data'
 UPGRADE_VOLUMES = {'review-data': '/app/review',
                    'review-workspaces': '/app/review-workspaces',
                    'review-native': '/app/review-native',
-                   'pr-agent-channels': '/app/pr-agent-channels'}
+                   'pr-agent-channels': '/app/pr-agent-channels', 'pr-agent-runs': '/app/pr-agent-runs'}
 # 旧版直接运行 Compose，使用目录名或显式项目名；新版安装器附加随机后缀。
 PROJECT_PATTERN = re.compile(r'gitea-manager(?:[-_][a-z0-9_-]+)?')
 

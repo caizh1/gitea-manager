@@ -2,10 +2,13 @@
 (() => {
   'use strict';
   const mark = '<!-- ai-review:summary:v1 -->';
-  const labels = { queued: '已排队', running: '正在审查', publishing: '正在发布', recovering: '正在核对发布结果',
-    succeeded: '审查完成', failed: '审查失败', incomplete: '审查未完成', superseded: '版本已过期', publish_unknown: '发布结果待核对',
+  const labels = { queued: '已识别到新提交，等待审查', running: '正在审查最新提交', publishing: '正在发布', recovering: '正在核对发布结果',
+    succeeded: '审查完成', partial: '部分完成', failed: '审查失败', incomplete: '审查未完成', superseded: '版本已过期',
+    publish_unknown: '暂时查不到本次审查结果',
     awaiting_publication: '历史待发布', awaiting_cost: '等待成本确认', budget_paused: '预算暂停',
-    cancelling: '取消中', cancelled: '已取消', interrupted: '工作进程中断，等待恢复', stopped: '已停止审查', outdated: '新提交等待审查' };
+    cancelling: '取消中', cancelled: '已取消', interrupted: '暂时查不到本次审查结果', stopped: '已停止审查',
+    outdated: '已识别到新提交，等待审查', historical: '已有审查报告', empty: '尚未收到审查状态' };
+  const reviewMarker = /^<!-- pr-agent:review:(full|incremental) -->$/;
   const sha = value => typeof value === 'string' && /^(?:[a-f0-9]{40})?$/.test(value);
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const timeValue = value => value === null || (Number.isFinite(value) && value >= 0);
@@ -28,6 +31,7 @@
           typeof p.error !== 'string' || p.error.length > 1000 || typeof p.stage !== 'string' || p.stage.length > 80 ||
           !(p.findings === null || integer(p.findings)) || !(p.review_id === null || integer(p.review_id)) ||
           typeof p.review_fragment !== 'string' || !/^(?:issuecomment-[1-9][0-9]*)?$/.test(p.review_fragment)) return null;
+      if (p.review_engine === 'pr_agent_native' && (!integer(p.native_epoch) || typeof p.native_partial !== 'boolean')) return null;
       if (p.coverage !== null && (!p.coverage || typeof p.coverage.complete !== 'boolean' ||
           !integer(p.coverage.files_reviewed) || !integer(p.coverage.files_total) || p.coverage.files_reviewed > p.coverage.files_total)) return null;
       // 老版本没有待办字段；新字段必须属于当前 PR 且计数与开关一致。
@@ -130,13 +134,20 @@
   function effectiveStatus(p, pr, now = Date.now() / 1000) {
     if (!p.enabled) return 'stopped';
     const closed = pr.state !== 'open' || pr.merged;
-    if (!closed && ((p.head && p.head !== pr.head.sha) || (!p.head && p.status === 'succeeded'))) return 'outdated';
+    if (!closed && ((p.head && p.head !== pr.head.sha) || (!p.head && p.status === 'succeeded') ||
+        (p.review_engine === 'pr_agent_native' && p.native_epoch !== pr.epoch))) return 'outdated';
     if (['running', 'publishing', 'recovering'].includes(p.status) && p.lease_until && p.lease_until < now) {
       return p.status === 'running' ? 'interrupted' : 'publish_unknown';
     }
-    return p.status === 'failed' && p.task_status === 'incomplete' ? 'incomplete' : p.status;
+    if (p.status === 'failed' && p.task_status === 'incomplete') return 'incomplete';
+    if (p.status === 'succeeded' && (p.native_partial || p.coverage?.complete === false)) return 'partial';
+    return p.status;
   }
-  if (typeof module === 'object' && module.exports) { module.exports = { parse, effectiveStatus, extractFragment }; return; }
+  function hasReport(rows, bots) {
+    return rows.some(row => bots.includes(row.user.id) &&
+      row.body.split('\n', 5).some(line => reviewMarker.test(line.trim())));
+  }
+  if (typeof module === 'object' && module.exports) { module.exports = { parse, effectiveStatus, extractFragment, hasReport }; return; }
   const script = document.currentScript;
   const base = script?.dataset.reviewBase || '';
   const bots = (script?.dataset.reviewBots || '').split(',').map(Number).filter(n => Number.isSafeInteger(n) && n > 0);
@@ -156,38 +167,13 @@
   card.hidden = document.getElementById('ai-review-page-data')?.dataset.configured === 'false';
   const updateRetry = retryControl(card, prPath, `${repoPath}/issues/${number}/comments`);
   card.setAttribute('aria-label', 'AI Code Review 审查进度');
-  const top = document.createElement('div'); top.className = 'air-heading';
-  const title = document.createElement('strong'); title.textContent = 'AI Code Review';
   const status = document.createElement('span'); status.className = 'air-status'; status.setAttribute('role', 'status');
-  status.textContent = '正在读取状态'; top.append(title, status);
-  const detail = document.createElement('p'), metrics = document.createElement('div'), bottom = document.createElement('div');
-  metrics.className = 'air-metrics'; bottom.className = 'air-footer';
-  const link = document.createElement('a'); link.textContent = '查看审查结果'; link.hidden = true;
-  const notice = document.createElement('span'); notice.className = 'air-notice'; bottom.append(link, notice);
-  card.append(top, detail, metrics, bottom); heading.after(card);
-  let timer, controller, disposed = false, cycle = 0, lastPayload = null, lastPR = null;
-  const fmt = value => value ? new Date(value * 1000).toLocaleString('zh-CN') : '尚无';
-  function textMetric(label, value) { const span = document.createElement('span'); span.textContent = `${label}：${value}`; metrics.append(span); }
-  function render(p, pr) {
-    const state = effectiveStatus(p, pr);
-    const lifecycle = pr.state === 'open' ? '' : p.pr_status === 'merged' ? 'PR 已合并 · ' : 'PR 已关闭 · ';
+  status.textContent = '正在读取状态';
+  card.append(status); heading.after(card);
+  let timer, controller, disposed = false, cycle = 0;
+  function render(state) {
     card.dataset.status = state;
-    status.textContent = lifecycle + labels[state];
-    const failure = ['failed', 'incomplete'].includes(state) && p.error;
-    detail.textContent = state === 'outdated' ? '当前 PR 已有新提交，下方审查结果属于历史版本。' : state === 'interrupted' ? labels[state] : failure || p.detail;
-    metrics.replaceChildren(); textMetric('审查版本', p.head ? p.head.slice(0, 12) : '等待读取');
-    textMetric('接收', fmt(p.received_at));
-    if (p.started_at) textMetric('开始', fmt(p.started_at));
-    if (p.finished_at) textMetric('结束', fmt(p.finished_at));
-    if (p.started_at) textMetric('已用时', `${Math.max(0, Math.floor((p.finished_at || Date.now()/1000) - p.started_at))} 秒`);
-    if (p.units_total !== null) textMetric('完成分析单元', `${p.units_completed}/${p.units_total}`);
-    if (p.findings !== null) textMetric('发现问题', `${p.findings} 项`);
-    if (p.coverage) textMetric('变更文件', `${p.coverage.files_reviewed}/${p.coverage.files_total}${p.coverage.complete ? '' : '（部分覆盖）'}`);
-    if (p.error && !failure) textMetric('说明', p.error);
-    link.hidden = !p.review_id || !p.review_fragment;
-    link.href = prPath + '#' + p.review_fragment;
-    link.textContent = state === 'outdated' ? '查看历史审查结果' : '查看审查结果';
-    notice.textContent = '每 5 秒自动更新 · 辅助审查';
+    status.textContent = labels[state];
   }
   async function get(path, signal) {
     const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal, headers: { Accept: 'text/html' } });
@@ -208,31 +194,28 @@
       if (!template || template.dataset.repository !== `${owner}/${repo}` || Number(template.dataset.number) !== number) throw new Error('PR 身份不匹配');
       const head = template.dataset.head || '';
       if (!sha(head) || (!head && template.dataset.closed !== 'true')) throw new Error('当前提交版本暂时不可用');
-      const pr = { state: template.dataset.closed === 'true' ? 'closed' : 'open', head: { sha: head } };
+      const revisions = [...template.content.querySelectorAll('span[data-review-revision]')]
+        .map(element => Number(element.dataset.reviewRevision)).filter(integer);
+      const epoch = revisions.reduce((latest, value) => Math.max(latest, value), 0);
+      const pr = { state: template.dataset.closed === 'true' ? 'closed' : 'open', head: { sha: head }, epoch };
       const identity = { id: Number(template.dataset.repositoryId), name: `${owner}/${repo}`, number };
       const rows = [...template.content.querySelectorAll('div[data-comment-id][data-author-id]')].map(element => ({
         body: element.textContent, user: { id: Number(element.dataset.authorId) }
-      })).filter(row => bots.includes(row.user.id) && row.body.startsWith(mark));
+      })).filter(row => bots.includes(row.user.id));
       const matches = rows.map(row => parse(row, identity, bots)).filter(Boolean);
       if (matches.length > 1) throw new Error('存在多条可信状态，需管理员核对');
       const parsed = matches[0] || null;
       if (current !== cycle || disposed || document.hidden) return;
-      card.hidden = template.dataset.configured === 'false';
       updateRetry(retryKey(raw, template, pr, parsed, !parsed && rows.some(row => row.body.startsWith(mark))));
-      if (parsed) { lastPayload = parsed; lastPR = pr; render(parsed, pr); }
-      else {
-        lastPayload = null; lastPR = null;
-        card.dataset.status = rows.length ? 'unavailable' : 'empty';
-        status.textContent = rows.length ? '审查状态暂不可读' : '尚未收到审查状态';
-        detail.textContent = rows.length ? '本页已有机器人总览，可在 PR 对话中查看原文。' : '此 PR 尚无机器人的审查状态记录。';
-        metrics.replaceChildren(); link.hidden = true; notice.textContent = '每 5 秒自动检查';
-      }
-    } catch (e) {
+      card.hidden = template.dataset.configured === 'false';
+      if (parsed) render(effectiveStatus(parsed, pr));
+      else if (rows.some(row => row.body.startsWith(mark))) render('publish_unknown');
+      else if (hasReport(rows, bots)) render('historical');
+      else render(template.dataset.native === 'true' && pr.state === 'open' ? 'queued' : 'empty');
+    } catch {
       if (current !== cycle || disposed || document.hidden) return;
       updateRetry('');
-      if (lastPayload) render(lastPayload, lastPR);
-      else status.textContent = '暂时无法读取审查状态';
-      notice.textContent = [401, 403, 404].includes(e.status) ? '请检查登录状态与仓库访问权限' : '状态更新暂时失败，正在自动重试；当前显示可能已过期';
+      render('publish_unknown');
     } finally {
       clearTimeout(timeout);
       if (current === cycle && !disposed && !document.hidden) timer = setTimeout(poll, Math.max(0, 5000 - (Date.now() - started)));

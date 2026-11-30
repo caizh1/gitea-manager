@@ -23,7 +23,7 @@ COPY review-runtime/ocr-LICENSE.txt /opt/review/ocr-LICENSE.txt
 COPY --chmod=555 review-runtime/vendor/rg-linux-x64 /usr/local/bin/rg
 COPY review-runtime/codex_session.py review-runtime/review_tools.py review-runtime/backend_responses.py review-runtime/codex_model.json /opt/review/
 COPY review-runtime/executor.py review-runtime/ocr_scan.py /opt/review/
-COPY review-runtime/pr_agent_session.py review-runtime/pr_agent_runner.py review-runtime/pr_agent_webhook.py /opt/review/
+COPY review-runtime/pr_agent_session.py review-runtime/pr_agent_runner.py review-runtime/pr_agent_webhook.py review-runtime/pr_agent_runs.py /opt/review/
 COPY review-runtime/pr_agent_local.py /opt/review/
 COPY backend/ai_review/__init__.py backend/ai_review/common.py backend/ai_review/diff.py backend/ai_review/pr_agent_encoding.py /opt/review/ai_review/
 COPY review-runtime/native_session.py review-runtime/native_gateway.py review-runtime/raw_diagnostics.py review-runtime/runtime_diagnostics.py review-runtime/runtime_probe.py review-runtime/legacy_adapter.py review-runtime/review_result_schema.json review-runtime/StructuredOutput.js /opt/review/
@@ -32,6 +32,9 @@ RUN test "$(/opt/review/codex --version)" = "codex-cli 0.169.0"
 RUN sha256sum /opt/review/ocr | grep -q '^1dc6b1ea37611a2c10d61cb755ab03f07dc3c1a88872963669443937211e7f3a ' \
     && /opt/review/ocr version | grep -q 'v1.14.4'
 RUN rg --version | grep -q '^ripgrep 14.1.1'
+RUN install -d -m 0700 -o 10001 -g 10001 /app/pr-agent-runs
+RUN PYTHONDONTWRITEBYTECODE=1 LD_LIBRARY_PATH=/opt/pr-agent-runtime/lib LITELLM_LOCAL_MODEL_COST_MAP=True /opt/pr-agent-runtime/bin/python3.12 -c "from pr_agent_webhook import gitea_app; from pr_agent_runs import RecordingAgent; assert gitea_app.PRAgent is RecordingAgent"
+LABEL io.gitea-manager.native-review-tasks="1"
 # 两种执行器共用上面的固定运行时与二进制层。
 ARG OPENCODE_BINARY=opencode-linux-x64
 ARG OPENCODE_VERSION=1.18.7

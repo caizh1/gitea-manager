@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import requests
 
@@ -194,7 +194,13 @@ def install(store, repository, manager_url, target):
 
             hook = ensure_binding(store, repo, client, callback, EVENTS, verify)
             binding = store.repo(repository).get('webhook_binding')
+        from .pr_agent_signals import pr_locator
+        url = actual.get('html_url', '').rstrip('/')
+        web = pr_locator(url + '/pulls/1')
+        path = unquote(urlsplit(url).path)
+        web_base = url.rsplit('/', 2)[0] if web and path.endswith('/' + repo['repo_name']) else ''
         store.repo_status(repository, native_pr_agent='ready', hook_id=hook['id'], webhook_binding=binding,
+                          gitea_web_url=web_base, native_progress_from=repo.get('native_progress_from') or time.time(),
                           webhook_url=callback, hook_status='原生 PR-Agent 已验签')
         with store.tx() as connection:
             connection.execute("""UPDATE jobs SET status='superseded',error='已切换到 PR-Agent 原生通道',updated=?

@@ -24,7 +24,9 @@ COPY --from=dependencies /usr/local /usr/local
 COPY --from=dependencies /source /app
 COPY --from=backup-tools /backup-tools /usr/local/lib/gitea-manager/backup-artifacts
 
-RUN mkdir -p /app/data/backups
+RUN mkdir -p /app/data/backups && install -d -m 0700 -o 10001 -g 10001 /app/pr-agent-runs
+RUN PYTHONDONTWRITEBYTECODE=1 python -c "from tempfile import TemporaryDirectory; from ai_review.store import Store; t = TemporaryDirectory(); store = Store(t.name + '/review.db'); assert store.jobs(status='partial') == {'items': [], 'total': 0}"
+LABEL io.gitea-manager.native-review-tasks="1"
 
 EXPOSE 5000
 

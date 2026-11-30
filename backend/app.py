@@ -298,5 +298,9 @@ def create_app():
     if os.environ.get('GM_UPGRADE_MAINTENANCE') != '1' and os.environ.get('AI_REVIEW_HOST_POLICY_FILE'):
         from ai_review.setup_service import start
         start(app)
+        from ai_review.pr_agent_signals import start_monitor
+        start_monitor(app)
+        from ai_review.native_runs import start as start_native_review_runs
+        start_native_review_runs(app)
 
     return app

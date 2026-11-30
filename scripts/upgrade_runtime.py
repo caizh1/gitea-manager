@@ -439,6 +439,7 @@ class Upgrade:
         workspace = runtime_mount('review-worker', '/app/review-workspaces', 'review-workspaces')
         native = runtime_mount('review-executor', '/app/review-native', 'review-native')
         channels = runtime_mount('backend', '/app/pr-agent-channels', 'pr-agent-channels')
+        run_receipts = runtime_mount('backend', '/app/pr-agent-runs', 'pr-agent-runs')
         for key in ('AI_REVIEW_GITEA_HOSTS', 'AI_REVIEW_MODEL_HOSTS', 'AI_REVIEW_WEBHOOK_HOSTS'):
             hosts = {h.strip().lower() for attrs in self.info['original'].values() for h in environment(attrs).get(key, '').split(',') if h.strip()}
             env[key] = ','.join(sorted(hosts))
@@ -513,7 +514,9 @@ class Upgrade:
         common.update(GM_UPGRADE_MAINTENANCE_FILE=env['GM_UPGRADE_MAINTENANCE_FILE'], PYTHONDONTWRITEBYTECODE='1')
         backend['volumes'] = [m for m in backend.get('volumes', []) if m['target'] not in (self.info.get('review_mount', {}).get('target'), '/app/review', master['target'], authorization['target'])] + [review, master, authorization]
         env['PR_AGENT_CHANNEL_DIR'] = '/app/pr-agent-channels'
-        backend['volumes'] = [m for m in backend['volumes'] if m['target'] != channels['target']] + [channels]
+        env['PR_AGENT_RUN_DIR'] = '/app/pr-agent-runs'
+        env['AI_REVIEW_NATIVE_PROGRESS'] = '1'
+        backend['volumes'] = [m for m in backend['volumes'] if m['target'] not in (channels['target'], run_receipts['target'])] + [channels, run_receipts]
         # 保留原业务网络并复用实际网络名，避免另起项目导致数据或连接失联。
         default_networks = backend.get('networks') or {'default': None}
         for key in default_networks:
@@ -565,8 +568,14 @@ class Upgrade:
                      '--host', '0.0.0.0', '--port', '5054'],
             environment={'LD_LIBRARY_PATH': '/opt/pr-agent-runtime/lib', 'HOME': '/tmp',
                          'TIKTOKEN_CACHE_DIR': '/opt/pr-agent-assets', 'LITELLM_LOCAL_MODEL_COST_MAP': 'True',
-                         'PYTHONDONTWRITEBYTECODE': '1'},
-            volumes=[dict(channels, read_only=True), dict(review, target='/app/review-maintenance', read_only=True)],
+                         'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONUNBUFFERED': '1', 'LOG_SANE': '0',
+                         'OTEL__IS_ENABLED': 'true', 'OTEL__EXPORTER_TYPE': 'console',
+                         'PR_AGENT_RUN_DIR': '/app/pr-agent-runs', 'OTEL__SERVICE_NAME': 'manager-pr-agent', 'OTEL__ENVIRONMENT': 'manager',
+                         'OTEL__INCLUDE_PR_URL': 'true', 'OTEL__INCLUDE_ERROR_DETAILS': 'false',
+                         'PUSH_OUTPUTS__ENABLE': 'true', 'PUSH_OUTPUTS__COMMANDS': 'review',
+                         'PUSH_OUTPUTS__CHANNELS': 'stdout', 'PR_REVIEWER__ENABLE_REVIEW_COVERAGE_FOOTER': 'true'},
+            volumes=[dict(channels, read_only=True), dict(review, target='/app/review-maintenance', read_only=True), run_receipts],
+            logging={'driver': 'local', 'options': {'max-size': '25m', 'max-file': '4'}},
             networks=default_networks, read_only=True, tmpfs=['/tmp:size=192m,mode=1777'], cap_drop=['ALL'],
             security_opt=['no-new-privileges:true'], mem_limit='2g')
         # 展示复用实际 Manager 数据卷，参与升级冻结和恢复。

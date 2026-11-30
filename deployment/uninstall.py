@@ -19,7 +19,7 @@ LABEL = 'com.docker.compose.project'
 VOLUMES = {
     'gitea': {'database-data', 'gitea-data'},
     'manager': {'manager-data', 'gitea-manager-data', 'review-data', 'executor-data', 'review-native',
-                'review-workspaces', 'diagnostic-data'},
+                'review-workspaces', 'diagnostic-data', 'pr-agent-runs'},
 }
 
 

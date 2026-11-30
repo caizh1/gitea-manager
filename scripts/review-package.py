@@ -72,6 +72,10 @@ with tarfile.open(offline/'运行镜像.tar') as archive:
         config_id='sha256:'+hashlib.sha256(raw).hexdigest()
         descriptor=next((r for r in index['manifests'] if r.get('annotations',{}).get('io.containerd.image.name','').endswith('/'+name)),None)
         if value['architecture']!='amd64' or value['os']!='linux':raise RuntimeError('离线镜像架构与验收范围不符')
+        if name in ('gitea-review-backend:offline', 'gitea-review-executor:offline', 'gitea-review-executor-legacy:offline'):
+            labels = value.get('config', {}).get('Labels') or {}
+            if labels.get('io.gitea-manager.native-review-tasks') != '1':
+                raise RuntimeError('离线归档中的镜像未通过原生审查任务检查，请使用当前主线重建：' + name)
         # 部分 Docker 版本返回 OCI 索引 ID，另一些返回配置 ID；两者均来自该次固定构建。
         if name in expected_images and expected_images[name] not in (config_id, descriptor['digest'] if descriptor else ''):
             raise RuntimeError('导出期间镜像标签发生变化，未生成混合版本交付包：'+name)

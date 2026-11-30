@@ -50,13 +50,13 @@ def job_filter(window, repository=None, allowed_jobs=None, allowed_repositories=
 
 def overview(store, window, repository=None, allowed_jobs=None, allowed_repositories=None):
     where, args = job_filter(window, repository, allowed_jobs, allowed_repositories)
-    cohort = 'WITH selected AS (SELECT j.id,j.repository,j.number,j.created,j.status FROM jobs j WHERE ' + where + ') '
+    cohort = 'WITH selected AS (SELECT j.id,j.repository,j.number,j.created,j.status,j.native FROM review_task_index j WHERE ' + where + ') '
     tz = ZoneInfo(window['timezone'])
     daily = {}
     start, end = date.fromisoformat(window['start']), date.fromisoformat(window['end'])
     for offset in range((end - start).days + 1):
         day = (start + timedelta(days=offset)).isoformat()
-        daily[day] = dict(date=day, succeeded=0, failed=0, other=0, p0=0, p1=0)
+        daily[day] = dict(date=day, succeeded=0, failed=0, partial=0, publish_unknown=0, other=0, p0=0, p1=0)
     def day_of(timestamp):
         return datetime.fromtimestamp(timestamp, tz).date().isoformat()
 
@@ -72,7 +72,12 @@ def overview(store, window, repository=None, allowed_jobs=None, allowed_reposito
         c.execute('BEGIN')
         for row in c.execute(cohort + 'SELECT * FROM selected', args):
             statuses[row['status']] += 1
-            daily[day_of(row['created'])][row['status'] if row['status'] in ('succeeded', 'failed') else 'other'] += 1
+            status = row['status']
+            if status in ('succeeded', 'failed') or (row['native'] and status in ('partial', 'publish_unknown')):
+                bucket = status
+            else:
+                bucket = 'other'
+            daily[day_of(row['created'])][bucket] += 1
         for row in c.execute(cohort + '''SELECT i.id,i.origin_job,i.repository,i.number,j.created,
                 json_extract(i.finding,'$.severity') AS severity,
                 json_extract(i.finding,'$.candidate_id') AS candidate,

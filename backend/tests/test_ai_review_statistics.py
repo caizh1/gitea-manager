@@ -168,6 +168,24 @@ class StatisticsPermissionTests(unittest.TestCase):
         self.assertEqual(f.request('/api/ai-review/statistics').json['summary']['failed'],0)
         self.assertEqual(f.request('/api/ai-review/statistics',client=f.admin,binding=None).json['summary']['failed'],1)
 
+    def test_native_list_detail_and_statistics_use_frozen_organization_scope(self):
+        f = self.fixture
+        visible = 'pr-agent-' + '1' * 32
+        hidden = 'pr-agent-' + '2' * 32
+        with f.state.tx() as c:
+            now = time.time()
+            for ident, binding in ((visible, 1), (hidden, 2)):
+                c.execute("""INSERT INTO native_review_runs
+                    (id,repository,number,status,created,updated,target_head,access_scope,pr_url,pending,partial)
+                    VALUES (?,1,1,'succeeded',?,?,'',?,'https://gitea.test/alpha/same/pulls/1',0,0)""",
+                    (ident, now, now, encode({'binding_id': binding, 'instance_epoch': f.epoch})))
+        rows = f.request('/api/ai-review/tasks?status=succeeded').json['items']
+        self.assertIn(visible, [row['id'] for row in rows])
+        self.assertNotIn(hidden, [row['id'] for row in rows])
+        self.assertTrue(f.request('/api/ai-review/tasks/' + visible).json['native_pr_agent'])
+        self.assertEqual(f.request('/api/ai-review/tasks/' + hidden).status_code, 404)
+        self.assertEqual(f.request('/api/ai-review/statistics').json['summary']['total'], 2)
+
     def test_archived_repository_is_platform_only(self):
         from models import db
         from access.scopes import ResourceScope

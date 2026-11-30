@@ -101,7 +101,13 @@ def review_job_ids(state):
     binding = current_binding()
     repositories = review_repository_ids()
     with state.connect() as connection:
-        rows = connection.execute("SELECT id FROM jobs WHERE repository IN (SELECT value FROM json_each(?)) AND json_extract(access_scope,'$.binding_id')=? AND json_extract(access_scope,'$.instance_epoch')=?",
+        rows = connection.execute("""SELECT id FROM (
+            SELECT id,repository,access_scope FROM jobs
+            UNION ALL
+            SELECT id,repository,access_scope FROM native_review_runs
+        ) WHERE repository IN (SELECT value FROM json_each(?))
+            AND json_extract(access_scope,'$.binding_id')=?
+            AND json_extract(access_scope,'$.instance_epoch')=?""",
                                   (json.dumps(repositories), binding.id, binding.instance_epoch)).fetchall()
     return sorted(set(keys) | {row['id'] for row in rows})
 
@@ -116,7 +122,12 @@ def guard_review(endpoint, binding, data):
     if job_id:
         if job_id not in review_job_ids(state):
             raise AccessError('资源不存在或无权访问', 404)
-        task = state.job(job_id, public=True, evidence=False)
+        from ai_review.native_runs import JOB_PREFIX, get_task
+        if job_id.startswith(JOB_PREFIX):
+            if endpoint != 'ai_review.task' or not (task := get_task(state, job_id)):
+                raise AccessError('资源不存在或无权访问', 404)
+        else:
+            task = state.job(job_id, public=True, evidence=False)
         require_resource('ai_repository', task['repository'])
     if endpoint == 'ai_review.clear_source_cache':
         raise AccessError('仅平台管理员可清理源码缓存', 403)

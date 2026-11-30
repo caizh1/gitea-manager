@@ -22,14 +22,14 @@
         <aside v-if="detailVisible" class="task-rail glass-card" aria-label="审查任务列表">
           <div class="rail-heading"><strong>审查任务</strong><span class="muted">{{ total }} 次</span></div>
           <el-select v-model="filterStatus" clearable placeholder="全部状态" aria-label="筛选任务状态" @change="changeStatus"><el-option v-for="(label, value) in taskStates" :key="value" :value="value" :label="label" /></el-select>
-          <div class="rail-rows"><button v-for="row in tasks" :key="row.id" type="button" class="task-choice" :class="{ selected: selectedTask === row.id }" :aria-current="selectedTask === row.id ? 'true' : undefined" @click="openTask(row.id)"><span class="task-choice-title">{{ repoName(row.repository) }}</span><span class="task-choice-meta"><strong>PR #{{ row.number }}</strong><el-tag :type="statusType(row.status)" size="small">{{ statusLabel(row.status) }}</el-tag></span><span class="muted">{{ fmt(row.created) }}</span></button><p v-if="!tasks.length" class="muted">当前筛选没有任务；已打开的详情仍可查看。</p></div>
+          <div class="rail-rows"><button v-for="row in tasks" :key="row.id" type="button" class="task-choice" :class="{ selected: selectedTask === row.id }" :aria-current="selectedTask === row.id ? 'true' : undefined" @click="openTask(row.id)"><span class="task-choice-title">{{ repoName(row.repository) }}<span v-if="row.native_pr_agent"> · PR-Agent</span></span><span class="task-choice-meta"><strong>PR #{{ row.number }}</strong><el-tag :type="statusType(row.status)" size="small">{{ row.progress?.label || statusLabel(row.status) }}</el-tag></span><span class="muted">{{ fmt(row.created) }}</span></button><p v-if="!tasks.length" class="muted">当前筛选没有任务；已打开的详情仍可查看。</p></div>
           <el-pagination v-model:current-page="page" :page-size="20" :total="total" layout="prev, next, total" @current-change="changePage" />
         </aside>
         <div v-show="!detailVisible" class="glass-card panel task-table-panel">
           <div class="review-toolbar"><h4>审查任务 <span class="muted">{{ total }} 次</span></h4><el-select v-model="filterStatus" clearable placeholder="全部状态" aria-label="筛选任务状态" class="selector" @change="changeStatus"><el-option v-for="(label, value) in taskStates" :key="value" :value="value" :label="label" /></el-select></div>
           <el-table :data="tasks" :row-class-name="({row}) => row.id === lastSelected ? 'last-selected' : ''" stripe max-height="var(--table-max-height)">
-            <el-table-column label="仓库 / PR" min-width="230"><template #default="{ row }">{{ repoName(row.repository) }} #{{ row.number }}</template></el-table-column>
-            <el-table-column label="代码版本" min-width="135"><template #default="{ row }"><code>{{ row.progress?.head?.slice(0, 12) || '等待读取' }}</code></template></el-table-column>
+            <el-table-column label="仓库 / PR" min-width="230"><template #default="{ row }">{{ repoName(row.repository) }} #{{ row.number }}<div v-if="row.native_pr_agent" class="muted">PR-Agent</div></template></el-table-column>
+            <el-table-column label="代码版本" min-width="135"><template #default="{ row }"><code>{{ row.progress?.head?.slice(0, 12) || (row.native_pr_agent && row.status !== 'running' ? '未确认' : '等待读取') }}</code></template></el-table-column>
             <el-table-column label="状态" min-width="135"><template #default="{ row }"><el-tag :type="statusType(row.status)">{{ row.progress?.label || statusLabel(row.status) }}</el-tag></template></el-table-column>
             <el-table-column label="当前阶段 / 成本确认" min-width="330"><template #default="{ row }">
               <div>{{ row.stage }}<span v-if="closedTask(row)" class="muted"> · {{ row.pr_status === 'merged' ? 'PR 已合并' : 'PR 已关闭' }}</span></div><div v-if="row.progress?.units_total != null" class="muted">完成单元 {{ row.progress.units_completed }}/{{ row.progress.units_total }}</div><div v-if="row.progress?.sync_error" class="failure">状态同步：{{ row.progress.sync_error }}</div>
@@ -44,14 +44,33 @@
               </div>
               <div v-else-if="row.status === 'awaiting_cost'" class="failure">成本摘要暂不可用，请刷新或查看详情。</div>
             </template></el-table-column>
-            <el-table-column label="执行耗时 / 批次" min-width="150"><template #default="{ row }">{{ row.timing ? Math.round(row.timing.execution_seconds) + ' 秒' : '历史记录' }}<div class="muted" v-if="row.batch_protocol">{{ row.progress?.units_completed || 0 }} / {{ row.progress?.units_total ?? '预检中' }}</div></template></el-table-column>
+            <el-table-column label="执行耗时 / 批次" min-width="150"><template #default="{ row }">{{ row.native_pr_agent ? nativeDuration(row) : row.timing ? Math.round(row.timing.execution_seconds) + ' 秒' : '历史记录' }}<div class="muted" v-if="row.batch_protocol">{{ row.progress?.units_completed || 0 }} / {{ row.progress?.units_total ?? '预检中' }}</div></template></el-table-column>
             <el-table-column label="创建时间 ↓" min-width="195"><template #default="{ row }">{{ fmt(row.created) }}<div class="muted">更新：{{ fmt(row.updated) }}</div></template></el-table-column>
-            <el-table-column label="操作" min-width="250"><template #default="{ row }"><div class="review-actions"><el-button link type="primary" @click="openTask(row.id)">详情</el-button><el-button v-if="!repoArchived(row.repository) && ['queued', 'running'].includes(row.status)" link type="danger" :loading="cancellingId === row.id" :disabled="Boolean(cancellingId)" @click="cancelTask(row)">强制取消</el-button><el-tag v-if="repoArchived(row.repository)" type="info">已归档</el-tag><el-button link :disabled="!config.enabled || row.status === 'cancelling'" @click="rerunTask(row)">{{ closedTask(row) ? '补审此版本' : '重新审查' }}</el-button></div></template></el-table-column>
+            <el-table-column label="操作" min-width="250"><template #default="{ row }"><div class="review-actions"><el-button link type="primary" @click="openTask(row.id)">详情</el-button><el-button v-if="!row.native_pr_agent && !repoArchived(row.repository) && ['queued', 'running'].includes(row.status)" link type="danger" :loading="cancellingId === row.id" :disabled="Boolean(cancellingId)" @click="cancelTask(row)">强制取消</el-button><el-tag v-if="repoArchived(row.repository)" type="info">已归档</el-tag><a v-if="row.report_url" :href="row.report_url" target="_blank" rel="noopener noreferrer">打开报告</a><el-button v-if="!row.native_pr_agent" link :disabled="!config.enabled || row.status === 'cancelling'" @click="rerunTask(row)">{{ closedTask(row) ? '补审此版本' : '重新审查' }}</el-button></div></template></el-table-column>
             <template #empty><el-empty description="启用仓库后，创建或更新 PR 即可自动审查。" /></template>
           </el-table>
           <el-pagination v-model:current-page="page" :page-size="20" :total="total" layout="prev, pager, next, total" @current-change="changePage" />
         </div>
-    <ReviewTaskDetail v-if="detailVisible" :open="detailVisible" :task="detail" :loading="detailLoading" :error="detailError" :cancelling="cancellingId === detail?.id" :can-cancel="!repoArchived(detail?.repository)" @cancel="cancelTask(detail)" @refresh="fetchDetail(selectedTask)" :repository="repositories.find(r => r.id === detail?.repository)?.repo_name || '仓库'" :instance="repositories.find(r => r.id === detail?.repository)?.server_name || ''" @close="closeDetail"><template #actions><template v-if="detail && !repoArchived(detail.repository)"><el-button size="small" :disabled="!config.enabled || detail.status === 'cancelling'" :loading="rerunning" @click="rerunTask(detail)">{{ closedTask(detail) ? '补审此版本' : '重新审查' }}</el-button></template></template></ReviewTaskDetail>
+        <section v-if="detailVisible && detail?.native_pr_agent" class="glass-card panel native-task-detail" aria-label="PR-Agent 审查详情">
+          <div class="review-toolbar">
+            <h4>PR-Agent 审查 · PR #{{ detail.number }}</h4>
+            <el-button @click="closeDetail">返回列表</el-button>
+          </div>
+          <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
+          <el-descriptions :column="1" border>
+            <el-descriptions-item label="仓库">{{ repoName(detail.repository) }}</el-descriptions-item>
+            <el-descriptions-item label="状态"><el-tag :type="statusType(detail.status)">{{ detail.stage }}</el-tag></el-descriptions-item>
+            <el-descriptions-item label="代码版本"><code>{{ detail.progress.head || '未确认' }}</code></el-descriptions-item>
+            <el-descriptions-item label="开始时间">{{ fmt(detail.started_at) }}</el-descriptions-item>
+            <el-descriptions-item v-if="detail.finished_at" label="结束时间">{{ fmt(detail.finished_at) }}</el-descriptions-item>
+          </el-descriptions>
+          <div class="review-actions native-task-links">
+            <a v-if="detail.pr_url" :href="detail.pr_url" target="_blank" rel="noopener noreferrer">打开 PR</a>
+            <a v-if="detail.report_url" :href="detail.report_url" target="_blank" rel="noopener noreferrer">打开 Gitea 报告</a>
+            <el-button :loading="detailLoading" @click="fetchDetail(selectedTask, true)">刷新状态</el-button>
+          </div>
+        </section>
+    <ReviewTaskDetail v-else-if="detailVisible" :open="detailVisible" :task="detail" :loading="detailLoading" :error="detailError" :cancelling="cancellingId === detail?.id" :can-cancel="!repoArchived(detail?.repository)" @cancel="cancelTask(detail)" @refresh="fetchDetail(selectedTask)" :repository="repositories.find(r => r.id === detail?.repository)?.repo_name || '仓库'" :instance="repositories.find(r => r.id === detail?.repository)?.server_name || ''" @close="closeDetail"><template #actions><template v-if="detail && !repoArchived(detail.repository)"><el-button size="small" :disabled="!config.enabled || detail.status === 'cancelling'" :loading="rerunning" @click="rerunTask(detail)">{{ closedTask(detail) ? '补审此版本' : '重新审查' }}</el-button></template></template></ReviewTaskDetail>
       </div>
     </section>
     <ReviewRepositories v-else-if="tab === 'repositories'" :repositories="repositories" :servers="servers" :config="config" :refreshing="refreshing" @refresh="refresh" @configure="editRepo" @webhook="row => { hookRepo = row; hookVisible = true }" @review="row => { manualRepo = row; manualVisible = true }" @download="row => downloadProgress(row.server_id)" />
@@ -207,7 +226,7 @@ const availableRepos = computed(() => repositories.value.filter(r => r.enabled &
 const sourceCache = ref(null)
 async function loadSourceCache() { try { sourceCache.value = (await api.get('/ai-review/source-cache')).data } catch(e) { showError(e) } }
 async function clearSourceCache(id) { try { await write('delete', '/source-cache/'+id); await loadSourceCache() } catch(e) { showError(e) } }
-const taskStates = { awaiting_publication:'历史待发布', awaiting_cost:'等待成本确认', budget_paused:'预算暂停', incomplete:'审查未完成', queued:'等待执行', running:'分析中', publishing:'发布中', recovering:'核对中', succeeded:'已完成', failed:'执行失败', cancelled:'已取消', cancelling:'取消中', superseded:'版本已过期', publish_unknown:'自动核对发布结果' }
+const taskStates = { awaiting_publication:'历史待发布', awaiting_cost:'等待成本确认', budget_paused:'预算暂停', incomplete:'审查未完成', partial:'部分完成', skipped:'已跳过', queued:'等待执行', running:'分析中', publishing:'发布中', recovering:'核对中', succeeded:'已完成', failed:'执行失败', cancelled:'已取消', cancelling:'取消中', superseded:'版本已过期', publish_unknown:'结果待确认' }
 let statisticsController, tasksController, statisticsGeneration = 0, lastStatisticsPoll = 0
 function scopeParams() { return { start: dates.value?.[0], end: dates.value?.[1], timezone, repository: filterRepo.value || undefined } }
 function listQuery() { return { ...scopeParams(), period: preset.value, last_task: lastSelected.value || undefined, page: String(page.value), status: filterStatus.value || undefined } }
@@ -249,10 +268,13 @@ let timer, catalogGeneration = 0, disposed = false, lastHealthPoll = 0, lastTask
 const workerStale = computed(() => config.value.enabled && (!health.value.find(h => h.name === 'worker') || Date.now()/1000-health.value.find(h => h.name === 'worker').updated > 90))
 const feedbackStale = computed(() => config.value.enabled && (!health.value.find(h => h.name === 'feedback') || Date.now()/1000-health.value.find(h => h.name === 'feedback').updated > 90))
 const progressStale = computed(() => config.value.enabled && (!health.value.find(h => h.name === 'progress') || Date.now()/1000-health.value.find(h => h.name === 'progress').updated > 90))
+const nativeDuration = row => row.finished_at
+  ? Math.max(0, Math.round(row.finished_at - row.started_at)) + ' 秒'
+  : '—'
 const fmt = value => value ? new Date(value*1000).toLocaleString('zh-CN') : '尚无'
 const repoName = id => { const r = repositories.value.find(r => r.id === id); return r ? `${r.server_name} / ${r.repo_name}${r.access_archived ? '（已归档）' : ''}` : `仓库 ${id ?? ''}` }
 const repoArchived = id => Boolean(repositories.value.find(row => row.id === id)?.access_archived)
-const statusLabel = s => ({ awaiting_publication: '历史待发布', awaiting_cost: '等待成本确认', budget_paused: '预算暂停', incomplete: '审查未完成', cancelling: '取消中', cancelled: '已取消', queued: '等待执行', running: '分析中', publishing: '发布与核对', recovering: '核对发布结果', publish_unknown: '自动核对发布结果', succeeded: '已完成', superseded: '版本已过期', failed: '执行失败' }[s] || s)
+const statusLabel = s => ({ awaiting_publication: '历史待发布', awaiting_cost: '等待成本确认', budget_paused: '预算暂停', incomplete: '审查未完成', partial: '部分完成', skipped: '已跳过', cancelling: '取消中', cancelled: '已取消', queued: '等待执行', running: '分析中', publishing: '发布与核对', recovering: '核对发布结果', publish_unknown: '结果待确认', succeeded: '已完成', superseded: '版本已过期', failed: '执行失败' }[s] || s)
 
 const effectiveModelTimeout = computed(() => {
   const { engine, task_timeout_seconds, review_timeout_seconds, model_request_timeout_seconds } = config.value
@@ -447,6 +469,7 @@ onUnmounted(() => { disposed = true; statisticsGeneration++; statisticsControlle
 .permission-guide dl { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 8px; }
 .permission-guide dd { margin: 0; overflow-wrap: anywhere; }
 .failure { color: #b45309; font-size: 12px; }
+.native-task-links { margin-top: 16px; }
 .el-pagination { margin-top: 20px; flex-wrap: wrap; }
 .el-alert { margin-bottom: 16px; }
 @media (max-width: 720px) { .review-grid, .reasoning-options { grid-template-columns: minmax(0, 1fr); } .panel { padding: 14px; } }

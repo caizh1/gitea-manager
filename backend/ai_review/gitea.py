@@ -11,6 +11,7 @@ import threading
 from urllib.parse import quote
 
 import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from .common import ReviewError, AccessRevoked, Stale, PublishUnknown, WriteRejected, endpoint, safe_path, valid_sha
 
@@ -81,6 +82,7 @@ class Gitea:
             raise ReviewError('原生审查总期限已到，停止读取 Gitea')
 
     def request_timeout(self, maximum=30):
+        maximum = min(maximum, getattr(self, 'http_timeout', maximum))
         deadline = getattr(self, 'deadline_at', None)
         return maximum if deadline is None else max(.1, min(maximum, deadline-time.time()))
 
@@ -119,8 +121,14 @@ class Gitea:
                     return None
                 import json
                 return json.loads(content)
-        except requests.RequestException:
+        except requests.RequestException as exc:
             if method not in ('GET', 'HEAD'):
+                reason = exc.args[0] if exc.args else None
+                if isinstance(exc, requests.ConnectTimeout) or (
+                        isinstance(reason, MaxRetryError) and isinstance(reason.reason, NewConnectionError)):
+                    error = WriteRejected('尚未连接到 Gitea，写入请求未发出')
+                    error.retryable = True
+                    raise error from None
                 raise PublishUnknown('Gitea 写入响应不确定，需要核对实际结果') from None
             raise ReviewError('Gitea 连接失败或超时') from None
         except (ValueError, UnicodeError):

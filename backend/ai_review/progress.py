@@ -1,5 +1,6 @@
 """单独运行的状态评论同步器；失败不会改变审查任务，也不持有模型权限。"""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
 import logging
@@ -26,12 +27,12 @@ SUMMARY_RESERVED = """EXISTS (
       (j.generation=p.generation AND j.status IN ('publishing','recovering','publish_unknown'))))"""
 
 
-def state_for(store, repository, number):
+def state_for(store, repository, number, include_job=True):
     with contextlib.closing(store.connect()) as c:
         state = c.execute(f'SELECT p.*, {SUMMARY_RESERVED} AS summary_reserved FROM pr_state p '
                           'WHERE p.repository=? AND p.number=?', (repository, number)).fetchone()
         row = c.execute('SELECT id FROM jobs WHERE repository=? AND number=? ORDER BY generation DESC LIMIT 1',
-                        (repository, number)).fetchone()
+                        (repository, number)).fetchone() if include_job else None
     return dict(state) if state else None, store.job(row['id']) if row else None
 
 
@@ -89,6 +90,8 @@ def comment_body(payload):
     encoded = base64.urlsafe_b64encode(encode(payload).encode()).decode()
     lifecycle = {'merged': 'PR 已合并 · ', 'closed': 'PR 已关闭 · '}.get(payload.get('pr_status'), '')
     text = SUMMARY_MARK + '\n' + DATA_PREFIX + encoded + ' -->\n### AI Code Review · ' + lifecycle + payload['label']
+    if payload.get('review_engine') == 'pr_agent_native':
+        return text
     text += '\n\n' + prose(payload['detail'])
     text += '\n\n审查版本：`' + (payload['head'] or '等待读取') + '`。'
     text += '\n\n接收：' + format_time(payload['received_at'])
@@ -123,6 +126,14 @@ def comment_body(payload):
     if payload['error']:
         text += '\n\n说明：' + prose(payload['error'])
     return text + '\n\n辅助审查意见，不作为合并门禁。'
+
+
+def retain_summary(body, comment):
+    previous = comment['body']
+    report = re.search(r'(?m)^<!-- ai-review:auto-summary:[0-9a-f]{32} -->$', previous)
+    if report:
+        return body + '\n\n**上一次已发布的审查结果**\n\n' + previous[report.start():]
+    return body
 
 
 class ProgressSync:
@@ -160,8 +171,9 @@ class ProgressSync:
 
     def belongs(self, row, repo, number):
         expected = '/' + repo['repo_name'] + f'/pulls/{number}'
-        prefix = urlsplit(repo['gitea_url']).path.rstrip('/')
-        return unquote(urlsplit(row.get('pull_request_url', '') or row.get('html_url', '')).path) == prefix + expected
+        actual = unquote(urlsplit(row.get('pull_request_url') or row.get('html_url') or '').path)
+        return any(actual == unquote(urlsplit(address).path).rstrip('/') + expected
+                   for address in (repo['gitea_url'], repo.get('gitea_web_url')) if address)
 
     def check_summary_body(self, repository, number, comment):
         body = comment['body']
@@ -187,6 +199,81 @@ class ProgressSync:
         except (ValueError, KeyError, IndexError, TypeError):
             pass
         raise ReviewError('历史总览正文无法完整核对，未覆盖')
+
+    def load_summary(self, client, repo, number, state, rows=None):
+        ident = state['summary_id']
+        if ident:
+            comment = client.request('GET', client.prefix + '/issues/comments/' + str(ident), missing=True)
+            if not comment:
+                raise ReviewError('原总览评论已删除，未自动补发')
+        else:
+            if rows is None:
+                rows = client.pages(client.prefix + f'/issues/{number}/comments')
+            owned = [row for row in rows if self.owned(row, repo)]
+            if len(owned) > 1:
+                raise ReviewError('发现多个机器人总体评论，请管理员核对后保留一条')
+            comment = owned[0] if owned else None
+        if comment:
+            if not self.owned(comment, repo) or not self.belongs(comment, repo, number):
+                raise ReviewError('总体评论不属于当前 PR')
+            self.check_summary_body(repo['id'], number, comment)
+        return comment
+
+    def write_summary(self, client, repo, number, pr, state, body, comment, *, native=False):
+        repository = repo['id']
+        sequence, generation = state['progress_seq'], state['generation']
+
+        def pr_changed(latest_pr):
+            return (pr_status(latest_pr) != pr_status(pr)
+                    or (pr_status(pr) == 'open' and any(latest_pr[k]['sha'] != pr[k]['sha'] for k in ('head', 'base'))))
+
+        if pr_changed(client.pr(number)):
+            return False
+        with self.store.tx() as c:
+            latest = c.execute('SELECT * FROM pr_state WHERE repository=? AND number=?', (repository, number)).fetchone()
+            if latest['progress_seq'] != sequence or latest['generation'] != generation:
+                return False
+            if native:
+                from .native_progress import owns_progress
+                current = self.store.repo(repository, c)
+                if current['revision'] != repo['revision'] or not owns_progress(current, self.store.config(connection=c)):
+                    return False
+            if comment is None and latest['progress_creating']:
+                raise ReviewError('总体评论创建结果待核对；尚未找到原请求结果，未重复创建')
+            c.execute('INSERT INTO review_issue_summaries VALUES (?,?,?,?) ON CONFLICT(repository,number) DO UPDATE SET pending=excluded.pending',
+                      (repository, number, comment['body'] if comment else '', body))
+            # 在写入前保留回执核对材料。进程重启后从同一 PR 认领已创建的评论。
+            c.execute('UPDATE pr_state SET progress_creating=? WHERE repository=? AND number=?',
+                      (int(comment is None), repository, number))
+        path = client.prefix + ('/issues/comments/' + str(comment['id']) if comment else f'/issues/{number}/comments')
+        if not comment or comment['body'] != body:
+            try:
+                actual = client.request('PATCH' if comment else 'POST', path, {'body': body})
+            except (AccessRevoked, WriteRejected):
+                # 只有这次写入明确遭拒才能撤销待确认标记。
+                with self.store.tx() as c:
+                    c.execute('UPDATE pr_state SET progress_creating=0 WHERE repository=? AND number=?', (repository, number))
+                    c.execute('UPDATE review_issue_summaries SET pending=NULL WHERE repository=? AND number=?', (repository, number))
+                raise
+            if not isinstance(actual, dict) or type(actual.get('id')) is not int:
+                raise ReviewError('总体评论写入响应无效，等待回读核对')
+            comment_id = actual['id']
+        else:
+            comment_id = comment['id']
+        actual = client.request('GET', client.prefix + '/issues/comments/' + str(comment_id))
+        if not self.owned(actual, repo) or not self.belongs(actual, repo, number) or actual['body'] != body:
+            raise ReviewError('总体评论回读校验失败')
+        changed = pr_changed(client.pr(number))
+        now = time.time()
+        with self.store.tx() as c:
+            c.execute('UPDATE review_issue_summaries SET body=?,pending=NULL WHERE repository=? AND number=?', (body, repository, number))
+            if changed:
+                c.execute('UPDATE pr_state SET progress_seq=progress_seq+1 WHERE repository=? AND number=?', (repository, number))
+            # 只确认本次发送的版本；写入期间到达的新事件保持待同步。
+            c.execute('''UPDATE pr_state SET summary_id=?,progress_creating=0,progress_synced=?,progress_sent_at=?,
+                         progress_next=?,progress_error='',progress_failures=0 WHERE repository=? AND number=?''',
+                      (comment_id, sequence, now, now+5, repository, number))
+        return True
 
     def adopt_reference(self, client, repo, job):
         """旧任务没有片段字段时，只读取已记录 Review，并验证作者、SHA 和本系统标记。"""
@@ -229,7 +316,6 @@ class ProgressSync:
                 if not job or state['summary_reserved']:
                     return False
                 native = (job.get('configuration') or {}).get('engine') in ('codex_cli', 'pr_agent')
-                seq, generation = state['progress_seq'], state['generation']
                 payload = payload_for(repo, state, job, self.store.config()['enabled'], pr)
                 body = comment_body(payload)
                 if native and job['status'] == 'succeeded':
@@ -244,76 +330,10 @@ class ProgressSync:
                 elif not native:
                     from .issue_lifecycle import overview
                     body += overview(self.store, repo, job, pr)
-                comment = None
-                if state['summary_id']:
-                    comment = client.request('GET', client.prefix + '/issues/comments/' + str(state['summary_id']), missing=True)
-                    if comment and (not self.owned(comment, repo) or not self.belongs(comment, repo, number)):
-                        raise ReviewError('总体评论归属不匹配，未覆盖现有讨论')
-                if comment is None and state['summary_id']:
-                    raise ReviewError('原总览评论已删除，未自动补发')
-                if comment is None:
-                    rows = client.pages(client.prefix + f'/issues/{number}/comments')
-                    owned = [r for r in rows if self.owned(r, repo)]
-                    if len(owned) > 1:
-                        raise ReviewError('发现多个机器人总体评论，请管理员核对后保留一条')
-                    comment = owned[0] if owned else None
-                    if comment and not self.belongs(comment, repo, number):
-                        raise ReviewError('总体评论不属于当前 PR')
-                if comment:
-                    self.check_summary_body(repository, number, comment)
-                    if native and job['status'] != 'succeeded':
-                        # 仅从已核对的系统评论保留正式报告。连续失败或重启时不叠加进度正文。
-                        previous = comment['body']
-                        report = re.search(r'(?m)^<!-- ai-review:auto-summary:[0-9a-f]{32} -->$', previous)
-                        if report:
-                            body += '\n\n**上一次已发布的审查结果**\n\n' + previous[report.start():]
-                # 每次外部写入前重新核对 head/base，不能以缓存 PR 冒充最新版本。
-                latest_pr = client.pr(number)
-                if (pr_status(latest_pr) != pr_status(pr) or
-                        (pr_status(pr) == 'open' and any(latest_pr[k]['sha'] != pr[k]['sha'] for k in ('head', 'base')))):
-                    return False
-                with self.store.tx() as c:
-                    latest = c.execute('SELECT * FROM pr_state WHERE repository=? AND number=?', (repository, number)).fetchone()
-                    if latest['progress_seq'] != seq or latest['generation'] != generation:
-                        return False
-                    if comment is None and latest['progress_creating']:
-                        raise ReviewError('总体评论创建结果待核对；尚未找到原请求结果，未重复创建')
-                    c.execute('INSERT INTO review_issue_summaries VALUES (?,?,?,?) ON CONFLICT(repository,number) DO UPDATE SET pending=excluded.pending',
-                              (repository, number, comment['body'] if comment else '', body))
-                    # 提交前持久化不确定窗口；即使进程在 POST 后崩溃，也只能回读接管。
-                    c.execute('UPDATE pr_state SET progress_creating=? WHERE repository=? AND number=?',
-                              (int(comment is None), repository, number))
-                path = client.prefix + ('/issues/comments/' + str(comment['id']) if comment else f'/issues/{number}/comments')
-                if not comment or comment.get('body') != body:
-                    try:
-                        actual = client.request('PATCH' if comment else 'POST', path, {'body': body})
-                    except (AccessRevoked, WriteRejected):
-                        # 只有这次写入明确遭拒才能撤销待确认标记；后面的回读失败仍保留回执。
-                        with self.store.tx() as c:
-                            c.execute('UPDATE pr_state SET progress_creating=0 WHERE repository=? AND number=?', (repository, number))
-                            c.execute('UPDATE review_issue_summaries SET pending=NULL WHERE repository=? AND number=?', (repository, number))
-                        raise
-                    if not isinstance(actual, dict) or type(actual.get('id')) is not int:
-                        raise ReviewError('总体评论写入响应无效，等待回读核对')
-                    comment_id = actual['id']
-                else:
-                    comment_id = comment['id']
-                actual = client.request('GET', client.prefix + '/issues/comments/' + str(comment_id))
-                if not self.owned(actual, repo) or not self.belongs(actual, repo, number) or actual.get('body') != body:
-                    raise ReviewError('总体评论回读校验失败')
-                latest_pr = client.pr(number)
-                changed_version = (pr_status(latest_pr) != pr_status(pr) or
-                                   (pr_status(pr) == 'open' and any(latest_pr[k]['sha'] != pr[k]['sha'] for k in ('head', 'base'))))
-                now = time.time()
-                with self.store.tx() as c:
-                    c.execute('UPDATE review_issue_summaries SET body=?,pending=NULL WHERE repository=? AND number=?', (body, repository, number))
-                    if changed_version:
-                        c.execute('UPDATE pr_state SET progress_seq=progress_seq+1 WHERE repository=? AND number=?', (repository, number))
-                    # 只确认本次发送的版本；写入期间到达的新事件保持待同步。
-                    c.execute('''UPDATE pr_state SET summary_id=?,progress_creating=0,progress_synced=?,progress_sent_at=?,
-                                 progress_next=?,progress_error='',progress_failures=0 WHERE repository=? AND number=?''',
-                              (comment_id, seq, now, now+5, repository, number))
-                return True
+                comment = self.load_summary(client, repo, number, state)
+                if comment and native and job['status'] != 'succeeded':
+                    body = retain_summary(body, comment)
+                return self.write_summary(client, repo, number, pr, state, body, comment)
         except Exception as exc:
             message = str(exc) if isinstance(exc, ReviewError) else '状态同步内部异常：' + type(exc).__name__
             try:
@@ -336,8 +356,10 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     sync = ProgressSync(store)
+    from .native_progress import NativeProgress
+    native = NativeProgress(sync)
     refresh_needed = True
-    with store.lock('进度同步进程'):
+    with store.lock('进度同步进程'), ThreadPoolExecutor(max_workers=4) as pool:
         while not stop.is_set():
             try:
                 store.health('progress', '独立进度同步进程运行中')
@@ -347,7 +369,13 @@ def main():
                     continue
                 if refresh_needed:
                     sync.refresh_native()
+                    native.refresh_pending()
                     refresh_needed = False
+                native_work = pool.map(lambda row: native.sync(**row), native.pending())
+                for _ in native_work:
+                    if stop.is_set():
+                        break
+                    store.health('progress', '独立进度同步进程运行中')
                 for item in sync.pending():
                     if stop.is_set():
                         break

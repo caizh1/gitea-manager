@@ -21,7 +21,7 @@ DEFAULTS = {**BATCH_DEFAULTS, **THINKING_DEFAULTS, **PR_AGENT_BUDGETS,
             'api_key': '', 'revision': 1, 'max_concurrent_reviews': 5, 'debounce_seconds': 20,
             'execution_revision': 1}
 ACTIVE = ('queued', 'running', 'publishing', 'recovering')
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 27
 
 
 class Store:
@@ -109,6 +109,10 @@ class Store:
             migrate_concurrency(c)
             from .model_retries import migrate as migrate_model_retries
             migrate_model_retries(c)
+            from .native_progress import migrate as migrate_native_progress
+            migrate_native_progress(c)
+            from .native_runs import migrate as migrate_native_runs
+            migrate_native_runs(c)
             if 'pr_agent_protocol' not in {row[1] for row in c.execute('PRAGMA table_info(jobs)')}:
                 c.execute('ALTER TABLE jobs ADD COLUMN pr_agent_protocol INTEGER NOT NULL DEFAULT 0')
             if 'review_version' not in {row[1] for row in c.execute('PRAGMA table_info(jobs)')}:
@@ -287,6 +291,8 @@ class Store:
                 c.execute("UPDATE jobs SET status='superseded',error='配置已变更',updated=? WHERE status IN ('queued','running','awaiting_cost','budget_paused','incomplete','awaiting_publication')", (time.time(),))
                 c.execute('UPDATE repositories SET last_reconcile=0')
                 c.execute('UPDATE pr_state SET progress_seq=progress_seq+1')
+            if changes & {'enabled', 'engine'}:
+                c.execute('UPDATE native_progress_prs SET next_at=0')
         from .pr_agent_channel import available, sync
         if available():
             for repo in self.repos():
@@ -341,6 +347,7 @@ class Store:
                 c.execute("UPDATE jobs SET status='superseded',error='仓库配置已变更',updated=? WHERE repository=? AND status IN ('queued','running','awaiting_cost','budget_paused','incomplete','awaiting_publication')",
                           (time.time(), repository))
                 c.execute('UPDATE pr_state SET progress_seq=progress_seq+1 WHERE repository=?', (repository,))
+                c.execute('UPDATE native_progress_prs SET next_at=0 WHERE repository=?', (repository,))
             else:
                 previous = c.execute('SELECT id,value FROM repositories WHERE server_id=? AND repo_id=?',
                                      (server_id, repo_id)).fetchone()
@@ -590,7 +597,9 @@ class Store:
 
     def jobs(self, page=1, repository=None, number=None, status=None, allowed_jobs=None, window=None, allowed_repositories=None):
         from .attention import STATES
-        if status is not None and status not in STATES: raise ReviewError('不支持的任务状态')
+        from .native_runs import LABELS, task_row
+        if status is not None and status not in (STATES | LABELS.keys()):
+            raise ReviewError('不支持的任务状态')
         conditions, args = [], []
         for field, value in (('repository',repository),('number',number),('status',status)):
             if value is not None: conditions.append(field+'=?'); args.append(value)
@@ -616,9 +625,15 @@ class Store:
                    "json_extract(result,'$.units_processed') AS units_processed")
         with contextlib.closing(self.connect()) as c:
             c.execute('BEGIN')
-            total = c.execute('SELECT count(*) FROM jobs' + where, args).fetchone()[0]
-            values = [dict(r) for r in c.execute('SELECT ' + columns + ' FROM jobs' + where +
-                      ' ORDER BY created DESC,id DESC LIMIT 20 OFFSET ?', args + [(page-1)*20])]
+            total = c.execute('SELECT count(*) FROM review_task_index' + where, args).fetchone()[0]
+            page_rows = c.execute('SELECT id,native FROM review_task_index' + where +
+                                  ' ORDER BY created DESC,id DESC LIMIT 20 OFFSET ?', args + [(page-1)*20]).fetchall()
+            values = [dict(row) for row in c.execute(
+                'SELECT ' + columns + ' FROM jobs WHERE id IN (SELECT value FROM json_each(?))',
+                (encode([row['id'] for row in page_rows if not row['native']]),))]
+            native_values = [task_row(row) for row in c.execute(
+                'SELECT * FROM native_review_runs WHERE id IN (SELECT value FROM json_each(?))',
+                (encode([row['id'] for row in page_rows if row['native']]),))]
             from .batch_store import cost_summaries
             costs = cost_summaries(c, [value['id'] for value in values
                                        if value.get('batch_protocol') and value['status'] == 'awaiting_cost'])
@@ -636,7 +651,8 @@ class Store:
                 value['cost_summary'] = costs.get(value['id'])
             from .session_events import project
             project(value)
-        return {'items': values, 'total': total}
+        by_id = {value['id']: value for value in values + native_values}
+        return {'items': [by_id[row['id']] for row in page_rows], 'total': total}
 
     def claim(self):
         now, owner = time.time(), secrets.token_hex(16)

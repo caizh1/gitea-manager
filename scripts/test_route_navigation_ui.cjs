@@ -23,6 +23,14 @@ const servers = [{ id: 1, name: '隔离测试服务器', host: '127.0.0.1', role
 const repositories = [{ id: 1, server_id: 1, server_name: servers[0].name, repo_name: '隔离导航仓库', enabled: true }]
 const publicationTask = { id: 'navigation-publication', repository: 1, number: 1, status: 'succeeded',
   stage: '自动发布完成', created: 1700000000, updated: 1700000000 }
+const nativePR = 'https://gitea.example/qa/code/pulls/17'
+const nativeAttempts = ['failed', 'succeeded'].map((status, index) => ({
+  id: 'pr-agent-' + String(index + 1).repeat(32), native_pr_agent: true, repository: 1, number: 17, status,
+  stage: index ? '已完成' : '执行失败', progress: { head: 'a'.repeat(40), label: index ? '已完成' : '执行失败' },
+  created: 1700000100 + index * 60, updated: 1700000110 + index * 60,
+  started_at: 1700000100 + index * 60, finished_at: 1700000110 + index * 60,
+  pr_url: nativePR, report_url: index ? nativePR + '#issuecomment-23' : '',
+}))
 const gitFailureTask = { id: 'navigation-git-failure', repository: 1, number: 2, status: 'failed',
   error: 'Git 仓库认证失败，请核对审查机器人凭据及仓库读取权限',
   diagnostic: { source: 'git_source', error_code: 'GIT_SOURCE_FAILED', phase: 'fetch',
@@ -83,7 +91,9 @@ function fixture(url, method, payload) {
   if (p === '/api/ai-review/repositories') return repositories
   if (p === '/api/ai-review/servers') return servers
   if (p === '/api/ai-review/statistics') return null
-  if (p === '/api/ai-review/tasks') return { items: [publicationTask], total: 1 }
+  if (p === '/api/ai-review/tasks') return { items: [nativeAttempts[1], nativeAttempts[0], publicationTask], total: 3 }
+  const nativeAttempt = nativeAttempts.find(row => p === '/api/ai-review/tasks/' + row.id)
+  if (nativeAttempt) return nativeAttempt
   if (p === '/api/ai-review/tasks/navigation-git-failure') return gitFailureTask
   if (p === '/api/ai-review/tasks/navigation-preflight-details') return preflightTask
   if (p === '/api/ai-review/tasks/navigation-preflight-summary') return { ...preflightTask, id: 'navigation-preflight-summary', snapshot: null }
@@ -247,6 +257,16 @@ async function main() {
   await drawer.waitFor({ state: 'hidden' })
   await navigate(page, '/ai-reviews'); await reviewReady(page, '/ai-reviews')
   assert.equal(await page.getByRole('button', { name: /确认发布|核对发布|确认未发布/ }).count(), 0)
+  const nativeRows = page.getByRole('row').filter({ hasText: '隔离导航仓库 #17' }).filter({ hasText: 'PR-Agent' })
+  await nativeRows.nth(1).waitFor()
+  assert.equal(await nativeRows.count(), 2)
+  await nativeRows.filter({ hasText: '执行失败' }).waitFor()
+  await nativeRows.filter({ hasText: '已完成' }).getByRole('button', { name: '详情' }).click()
+  const nativeDetail = page.getByRole('region', { name: 'PR-Agent 审查详情' })
+  await nativeDetail.getByText(nativeAttempts[1].progress.head, { exact: true }).waitFor()
+  assert.equal(await nativeDetail.getByRole('link', { name: '打开 Gitea 报告' }).getAttribute('href'), nativeAttempts[1].report_url)
+  await nativeDetail.getByRole('button', { name: '返回列表' }).click()
+  results.push({ 场景: '同一提交的原生首审与重审分别在任务表显示，详情可打开本次报告', 结果: '通过' })
   await navigate(page, '/ai-reviews?tab=tasks&task=navigation-git-failure')
   const failure = page.getByLabel('任务失败详情', { exact: true })
   await failure.locator(':scope > summary').click()

@@ -465,7 +465,12 @@ def dataset_history(repository,ident):
 
 @ai_review_bp.get('/tasks/<job>')
 def task(job):
-    return jsonify(store().job(job, public=True, evidence=request.args.get('evidence', '1') != '0'))
+    from ai_review.native_runs import JOB_PREFIX, get_task
+    state = store()
+    if job.startswith(JOB_PREFIX):
+        recorded = get_task(state, job)
+        return jsonify(recorded) if recorded else (jsonify(error='审查任务不存在'), 404)
+    return jsonify(state.job(job, public=True, evidence=request.args.get('evidence', '1') != '0'))
 
 
 @ai_review_bp.get('/tasks/<job>/rules')

@@ -30,3 +30,4 @@ offline/
 /review-runtime/vendor/pr-agent-source.tar.gz
 
 /review-runtime/vendor/ocr-linux-amd64
+/review-runtime/vendor/opencode-legacy-linux-x64

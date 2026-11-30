@@ -84,10 +84,20 @@ class InstallTests(unittest.TestCase):
         self.assertIn('pr_agent_webhook:app', native['command'])
         self.assertNotIn('ports', native)
         self.assertTrue(native['read_only'])
+        self.assertEqual(native['environment']['OTEL__EXPORTER_TYPE'], 'console')
+        self.assertEqual(native['environment']['PUSH_OUTPUTS__CHANNELS'], 'stdout')
+        self.assertEqual(native['environment']['PR_REVIEWER__ENABLE_REVIEW_COVERAGE_FOOTER'], 'true')
+        self.assertEqual(native['logging']['driver'], 'local')
         mounts = {m['target']: m for m in native['volumes']}
         self.assertTrue(mounts['/app/pr-agent-channels']['read_only'])
+        run_dir = native['environment']['PR_AGENT_RUN_DIR']
+        self.assertEqual(run_dir, services['backend']['environment']['PR_AGENT_RUN_DIR'])
+        backend_mounts = {m['target']: m for m in services['backend']['volumes'] if isinstance(m, dict)}
+        self.assertEqual(mounts[run_dir], backend_mounts[run_dir])
+        self.assertFalse(mounts[run_dir]['read_only'])
         self.assertFalse(any(m['source'] == '/var/run/docker.sock' for m in native['volumes']))
         self.assertEqual(services['backend']['environment']['INTEGRATION_ENABLED'], 'false')
+        self.assertEqual(services['backend']['environment']['AI_REVIEW_NATIVE_PROGRESS'], '1')
         self.assertNotIn('INTEGRATION_SERVICE_TOKEN', services['backend']['environment'])
         self.assertNotIn('ports', services['backend'])
         for name in ('review-worker', 'review-progress', 'review-feedback', 'review-executor'):
@@ -113,7 +123,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(services['review-executor']['volumes'][0]['target'], '/app/review-native')
         for service in services.values():
             for mount in service.get('volumes', []):
-                if isinstance(mount, dict):
+                if isinstance(mount, dict) and mount['source'] != 'pr-agent-runs':
                     self.assertTrue(mount['volume']['nocopy'])
 
     def test_gitea_database_private_and_install_locked(self):

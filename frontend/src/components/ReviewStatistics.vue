@@ -29,11 +29,11 @@ const cards = computed(() => [
   { label: 'P1 问题', value: props.data.summary.p1, unit: '个', tone: 'warning', note: '台账去重 · 高优先级' },
   { label: '用户已接受', value: props.data.summary.accepted, unit: '个', tone: 'accepted', note: props.data.summary.accepted == null ? '暂无可关联的接受数据' : '已有人工“有效”反馈' },
 ])
-const labels = { awaiting_cost:'等待成本确认', budget_paused:'预算暂停', incomplete:'审查未完成', queued:'排队中', running:'审查中', publishing:'发布中', recovering:'核对中', cancelling:'取消中', cancelled:'已取消', superseded:'已过期', publish_unknown:'发布待核对' }
+const labels = { awaiting_cost:'等待成本确认', budget_paused:'预算暂停', incomplete:'审查未完成', queued:'排队中', running:'审查中', publishing:'发布中', recovering:'核对中', cancelling:'取消中', cancelled:'已取消', superseded:'已过期', publish_unknown:'结果待确认', partial:'部分完成', skipped:'已跳过' }
 const otherStatuses = computed(() => Object.fromEntries(Object.entries(props.data.statuses).filter(([k]) => !['succeeded','failed'].includes(k))))
 const successRate = computed(() => { const n = props.data.summary.succeeded + props.data.summary.failed; return n ? (props.data.summary.succeeded / n * 100).toFixed(1) + '%' : '—' })
 const daily = computed(() => props.data.daily.map(row => ({ ...row, label: row.date })))
-const taskSeries = [{ key:'succeeded',label:'成功',color:'#35836d' },{ key:'failed',label:'失败',color:'#d66b70' },{ key:'other',label:'其他',color:'#abb8ca' }]
+const taskSeries = [{ key:'succeeded',label:'成功',color:'#35836d' },{ key:'failed',label:'失败',color:'#d66b70' },{ key:'partial',label:'部分完成',color:'#a67b27' },{ key:'publish_unknown',label:'结果待确认',color:'#7296c4' },{ key:'other',label:'其他',color:'#abb8ca' }]
 const feedbackRows = computed(() => Object.entries({ accepted:'已接受', false_positive:'误报', other:'其他反馈', conflict:'反馈冲突', withdrawn:'已撤销或失效', pending:'待补充或停用', unreviewed:'尚未反馈', unavailable:'暂无接受数据' }).map(([key,label]) => ({ key,label,value:props.data.feedback[key] || 0 })))
 </script>
 <style scoped>

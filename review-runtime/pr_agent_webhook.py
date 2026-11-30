@@ -14,8 +14,12 @@ from starlette_context import context
 from starlette_context.middleware import RawContextMiddleware
 
 from pr_agent.config_loader import global_settings
+from pr_agent.git_providers.gitea_provider import RepoApi
 from pr_agent.servers import gitea_app
 from pr_agent.servers.request_body_limit import create_server_app
+
+from pr_agent_runs import RecordingAgent, observe_publication
+
 
 ROOT = Path(os.environ.get('PR_AGENT_CHANNEL_DIR', '/app/pr-agent-channels'))
 CHANNEL = re.compile(r'/pr-agent/([1-9][0-9]*)/api/v1/gitea_webhooks')
@@ -32,6 +36,8 @@ class RequestSettings:
 # 官方入口在验签后复制默认配置，为后台任务建立独立上下文。
 # 此处让它复制当前仓库的配置。同进程处理其他仓库时不会共享密钥或模型配置。
 gitea_app.global_settings = RequestSettings()
+gitea_app.PRAgent = RecordingAgent
+observe_publication(RepoApi)
 
 
 def channel_config(channel):
@@ -86,6 +92,7 @@ class ChannelSettings:
         for name, value in config['settings'].items():
             settings.set(name, value)
         context['settings'] = settings
+        context['manager_review_channel'] = int(channel)
         scope = dict(scope, path='/api/v1/gitea_webhooks')
 
         async def record(message):
@@ -106,7 +113,19 @@ async def official_webhook(background_tasks: gitea_app.BackgroundTasks, request:
                            response: gitea_app.Response):
     if 'settings' not in context:
         raise HTTPException(status_code=404)
-    return await official(background_tasks, request, response)
+    reply = await official(background_tasks, request, response)
+    # 官方入口已验签，后台命令会沿用本次请求的上下文。
+    payload = await request.json()
+    if isinstance(payload, dict):
+        repo = payload.get('repository')
+        pr = payload.get('pull_request')
+        if isinstance(repo, dict) and isinstance(pr, dict):
+            repo_id, number = repo.get('id'), pr.get('number')
+            if type(repo_id) is int and repo_id > 0 and type(number) is int and number > 0:
+                context['manager_review_identity'] = {
+                    'repository': context['manager_review_channel'], 'repo_id': repo_id, 'number': number,
+                }
+    return reply
 
 
 @app.get('/health')
