@@ -400,6 +400,22 @@ class ProgressTests(unittest.TestCase):
         again = Store(self.store.path)
         self.assertEqual(state_for(again, self.repo, 1)[0]['progress_seq'], before['progress_seq'])
 
+    def test_review_command_includes_only_ready_native_repositories(self):
+        rows = [
+            dict(id=i, repo_id=i + 10, bot_id=9, native_pr_agent=channel, enabled=enabled, access_archived=archived)
+            for i, (channel, enabled, archived) in enumerate([
+                ('ready', True, False), ('ready', False, False), ('switching', True, False),
+                (None, True, False), ('ready', True, True)], start=1)
+        ]
+
+        def gate(**options):
+            with zipfile.ZipFile(build_assets(rows, **options)) as archive:
+                return archive.read('footer.fragment.tmpl').decode().split('data-review-user="')[1].split('"', 1)[0]
+
+        self.assertEqual(gate(), '')
+        self.assertIn('(eq .Repository.ID 11)', gate(review_commands=True))
+        self.assertIn('(eq .Repository.ID 11 12)', gate(review_commands=True, activating=2))
+
     def test_export_has_no_secrets_and_installer_preserves_custom_footer(self):
         bundle = build_assets([self.store.repo(self.repo)])
         with zipfile.ZipFile(bundle) as archive:

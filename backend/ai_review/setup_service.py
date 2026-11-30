@@ -335,7 +335,6 @@ def _execute(store, job, pool):
     from models import db, GiteaServer
     from .assets.install import Installer
     from .progress_assets import build_assets
-    from .pr_agent_channel import available as native_available
     from routes.ai_review_routes import repository_values, ensure_webhook
     ident = job['id']; value = json.loads(job['value'])
     update(store, ident, stage='检查内网模型实际调用', needs_callback=False, error='', results=[], steps=[])
@@ -346,7 +345,6 @@ def _execute(store, job, pool):
     if old['revision'] != value['config_revision']:
         raise ReviewError('模型配置在检查期间发生变化，请继续检查以验证当前保存配置')
     expected_revision = old['revision']
-    native_channel = native_available() and old['engine'] == 'pr_agent'
     wanted = {k: value[k] for k in ('api_base_url', 'model')}
     same = all(old[k] == wanted[k] for k in wanted) and old['api_key'] and store.unseal(old['api_key']) == store.unseal(value['api_key'])
     if not same:
@@ -409,14 +407,15 @@ def _execute(store, job, pool):
             elif not native_hook:
                 raise ReviewError('空仓库尚无提交，无法验证 Webhook，请有首个提交后继续接入')
             done(selection['name'], 'Webhook 安装及投递')
-            if not native_channel:
-                stage(selection['name'], '安装并热重载 PR 进度组件')
-                rows = [r for r in store.repos(public=True) if not r.get('access_archived') and r.get('gitea_url', '').rstrip('/') == gitea_address(target.gitea_url)]
-                with tempfile.TemporaryDirectory(prefix='审查组件-') as folder:
-                    with zipfile.ZipFile(build_assets(rows)) as archive: archive.extractall(folder)
-                    installer.asset_root = folder
-                    installer.execute()
-                done(selection['name'], 'PR 进度组件')
+            stage(selection['name'], '安装并热重载 PR 进度组件')
+            rows = [r for r in store.repos(public=True) if not r.get('access_archived') and r.get('gitea_url', '').rstrip('/') == gitea_address(target.gitea_url)]
+            with tempfile.TemporaryDirectory(prefix='review-widget-') as folder:
+                with zipfile.ZipFile(build_assets(rows, review_commands=old['engine'] == 'pr_agent',
+                                                  activating=repo['id'])) as archive:
+                    archive.extractall(folder)
+                installer.asset_root = folder
+                installer.execute()
+            done(selection['name'], 'PR 进度组件')
             current = store.repo(repo['id'])
             if current['revision'] != repo['revision']:
                 raise ReviewError('仓库配置在接入期间发生变化，未覆盖管理员的新设置')

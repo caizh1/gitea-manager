@@ -8,10 +8,12 @@ import zipfile
 from .common import ReviewError
 
 
-def build_assets(repositories):
-    bots = sorted({r['bot_id'] for r in repositories if type(r.get('bot_id')) is int and r['bot_id'] > 0})
-    if not bots:
+def build_assets(repositories, *, review_commands=False, activating=None):
+    rows = [r for r in repositories if not r.get('access_archived') and type(r.get('repo_id')) is int
+            and r['repo_id'] > 0 and type(r.get('bot_id')) is int and r['bot_id'] > 0]
+    if not rows:
         raise ReviewError('请先为该实例配置至少一个 Review 仓库及可信机器人')
+    bots = sorted({r['bot_id'] for r in rows})
     root = Path(__file__).with_name('assets')
     files = {}
     assets = {}
@@ -24,10 +26,18 @@ def build_assets(repositories):
                 + '" data-review-base="{{AppSubUrl}}" data-review-bots="' + ','.join(map(str, bots)) + '"></script>\n')
     # 1.26.4 REST API 不接受浏览器会话。由原生 PR 页面权限保护这段模板数据，
     # 只导出可信机器人的普通评论；源码评论经 Go 模板转义，不进入执行上下文。
-    condition = 'or ' + ' '.join('(eq .PosterID ' + str(bot) + ')' for bot in bots)
-    fragment += ('{{if and .Issue .Issue.IsPull}}\n<!-- gitea-manager:progress:data:begin -->\n'
+    condition = 'or ' + ' '.join(f"(and (eq $reviewRepo {r['repo_id']}) (eq .PosterID {r['bot_id']}))" for r in rows)
+    configured = ' '.join(str(ident) for ident in sorted({r['repo_id'] for r in rows}))
+    # 接入流程安装模板后才启用当前仓库，其余仓库按实际开关导出。
+    retry_ids = [str(r['repo_id']) for r in rows if review_commands and r.get('native_pr_agent') == 'ready'
+                 and (r.get('enabled') or (activating is not None and r.get('id') == activating))]
+    reviewer = ('{{if and .IsSigned (not .Issue.IsClosed) (not .Repository.IsArchived) (eq .Repository.ID '
+                + ' '.join(retry_ids) + ')}}{{.SignedUser.ID}}{{end}}') if retry_ids else ''
+    fragment += ('{{if and .Issue .Issue.IsPull}}{{$reviewRepo := .Repository.ID}}\n<!-- gitea-manager:progress:data:begin -->\n'
         + '<template id="ai-review-page-data" data-repository-id="{{.Repository.ID}}" data-repository="{{.Repository.FullName}}" '
         + 'data-number="{{.Issue.Index}}" data-closed="{{.Issue.IsClosed}}" '
+        + 'data-configured="{{eq $reviewRepo ' + configured + '}}" '
+        + 'data-review-user="' + reviewer + '" '
         + 'data-head="{{if .HeadBranchCommitID}}{{.HeadBranchCommitID}}{{else}}{{.PullHeadCommitID}}{{end}}">\n'
         + '{{range .Issue.Comments}}{{if and (eq .Type 0) (' + condition + ')}}'
         + '<div data-comment-id="{{.ID}}" data-author-id="{{.PosterID}}">{{.Content}}</div>'

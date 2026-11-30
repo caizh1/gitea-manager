@@ -12,6 +12,8 @@
 
 PR-Agent 和 Codex 在调用模型前遇到源码编码等问题时，PR 卡片会显示“审查未完成”和 Manager 记录的失败原因。其他执行错误显示“审查失败”。升级 Manager 后，进度服务会补写每个 PR 当前一轮的原生任务状态，已安装的旧版组件也能显示失败原因。重新审查会更新同一条状态评论，上一次正式发布的报告会标明属于历史。正式总览正在核对写入回执时，进度服务等待核对结束。
 
+原生 PR-Agent 仓库在开放 PR 的审查失败或尚无状态记录时提供「重新审查」。点击一次会用当前账号发表 `/review` 评论，适用于对话、提交和文件变更页。已有仓库升级 Manager 后，重新执行「接入仓库 → 检查并启用」即可热更新模板。
+
 ## 给已有内网 Gitea 容器安装
 
 先部署新 Manager、Worker 和独立 `review-progress` 服务。生产配置已加入 `compose.ai-review.yml`，镜像映射加入 `compose.ai-review.images.yml`。同步进程复用后端镜像和 Review SQLite 持久卷，不挂载 Manager 数据库、Docker socket 或执行器凭据，不调用模型。升级前等待当前任务结束，再协调替换旧 Worker，避免旧版 Publisher 和新进度进程同时维护总体评论。

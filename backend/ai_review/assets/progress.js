@@ -51,6 +51,82 @@
     if (start < 0 || end < start || end - start > 256000) throw new Error('未收到可信页面状态');
     return raw.slice(start, end + endMark.length);
   }
+  function retryKey(raw, template, pr, payload, hasInvalidSummary) {
+    const user = template.dataset.reviewUser;
+    if (!/^[1-9][0-9]*$/.test(user || '') || pr.state !== 'open' || hasInvalidSummary) return '';
+    // 取对话页实际渲染的评论表单，兼容锁定讨论和增强版只读账号。
+    if (!/<form\b[^<>]*\sid="comment-form"(?=[\s>])[^<>]*>/i.test(raw)) return '';
+    if (payload) {
+      if (payload.review_engine && payload.review_engine !== 'pr_agent_native') return '';
+      const state = effectiveStatus(payload, pr);
+      if (!['failed', 'incomplete', 'interrupted', 'publish_unknown', 'partial'].includes(state)
+          && !(state === 'succeeded' && payload.native_partial)) return '';
+    }
+    return [user, template.dataset.repositoryId, pr.head.sha, payload?.job || ''].join('/');
+  }
+  function retryControl(card, prPath, commentPath) {
+    let group, button, feedback, currentKey = '', sending = false;
+    const storage = 'gitea-ai-review-retry:' + prPath;
+    let hold = {};
+    try { hold = JSON.parse(sessionStorage.getItem(storage)) || {}; } catch { /* 浏览器可能禁用存储。 */ }
+
+    function remember(key, until) {
+      hold = { key, until };
+      try { sessionStorage.setItem(storage, JSON.stringify(hold)); } catch { /* 当前页面仍防止重复提交。 */ }
+    }
+    function update(key) {
+      if (!group && !key) return;
+      if (!group) {
+        group = document.createElement('div'); group.className = 'air-retry';
+        button = document.createElement('button'); button.type = 'button';
+        button.className = 'ui small basic button'; button.textContent = '重新审查';
+        button.title = '以当前账号在此 PR 发表 /review 评论';
+        button.addEventListener('click', send);
+        feedback = document.createElement('span'); feedback.setAttribute('role', 'status');
+        group.append(button, feedback); card.append(group);
+      }
+      const held = hold.key === key && Date.now() < hold.until;
+      if (key !== currentKey) feedback.textContent = held ? '请先在 PR 对话中核对 /review 评论。' : '';
+      currentKey = key;
+      group.hidden = !key;
+      button.disabled = !key || sending || held;
+    }
+    async function send() {
+      if (!currentKey || sending || button.disabled) return;
+      const key = currentKey;
+      sending = true;
+      remember(key, Date.now() + 60000);
+      update(key);
+      feedback.textContent = '正在发表 /review 评论…';
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
+      try {
+        // 只提交固定命令，保留评论草稿、附件和 PR 的开关状态。
+        const headers = { Accept: 'application/json' };
+        if (window.config?.csrfToken) headers['X-Csrf-Token'] = window.config.csrfToken;
+        const response = await fetch(commentPath, { method: 'POST', mode: 'same-origin', credentials: 'same-origin',
+          redirect: 'error', signal: controller.signal, headers, body: new URLSearchParams({ content: '/review' }) });
+        if (response.status >= 400 && response.status < 500) {
+          remember(key, 0);
+          if (key === currentKey) feedback.textContent = 'Gitea 拒绝了评论，请检查登录状态和评论权限。';
+          return;
+        }
+        if (!response.ok) throw new Error();
+        const reply = await response.json();
+        const receipt = new URL(reply.redirect, location.origin);
+        if (receipt.origin !== location.origin || receipt.pathname !== prPath || receipt.search ||
+            !/^#issuecomment-[1-9][0-9]*$/.test(receipt.hash)) throw new Error();
+        if (key === currentKey) feedback.textContent = '已发表 /review 评论，等待审查结果。';
+      } catch {
+        if (key === currentKey) feedback.textContent = '发送结果待确认，请先在 PR 对话中核对 /review 评论。';
+      } finally {
+        clearTimeout(timeout);
+        sending = false;
+        update(currentKey);
+      }
+    }
+    return update;
+  }
   function effectiveStatus(p, pr, now = Date.now() / 1000) {
     if (!p.enabled) return 'stopped';
     const closed = pr.state !== 'open' || pr.merged;
@@ -74,8 +150,11 @@
   const number = Number(match[3]);
   const heading = document.querySelector('.repository.view.issue.pull .issue-title-header');
   if (!heading || document.getElementById('ai-review-progress')) return;
-  const prPath = `${prefix}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}`;
+  const repoPath = `${prefix}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const prPath = `${repoPath}/pulls/${number}`;
   const card = document.createElement('section'); card.id = 'ai-review-progress'; card.className = 'ai-review-progress';
+  card.hidden = document.getElementById('ai-review-page-data')?.dataset.configured === 'false';
+  const updateRetry = retryControl(card, prPath, `${repoPath}/issues/${number}/comments`);
   card.setAttribute('aria-label', 'AI Code Review 审查进度');
   const top = document.createElement('div'); top.className = 'air-heading';
   const title = document.createElement('strong'); title.textContent = 'AI Code Review';
@@ -138,6 +217,8 @@
       if (matches.length > 1) throw new Error('存在多条可信状态，需管理员核对');
       const parsed = matches[0] || null;
       if (current !== cycle || disposed || document.hidden) return;
+      card.hidden = template.dataset.configured === 'false';
+      updateRetry(retryKey(raw, template, pr, parsed, !parsed && rows.some(row => row.body.startsWith(mark))));
       if (parsed) { lastPayload = parsed; lastPR = pr; render(parsed, pr); }
       else {
         lastPayload = null; lastPR = null;
@@ -148,6 +229,7 @@
       }
     } catch (e) {
       if (current !== cycle || disposed || document.hidden) return;
+      updateRetry('');
       if (lastPayload) render(lastPayload, lastPR);
       else status.textContent = '暂时无法读取审查状态';
       notice.textContent = [401, 403, 404].includes(e.status) ? '请检查登录状态与仓库访问权限' : '状态更新暂时失败，正在自动重试；当前显示可能已过期';

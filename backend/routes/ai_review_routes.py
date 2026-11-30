@@ -196,8 +196,11 @@ def catalog():
 def progress_assets(server_id):
     target = server(server_id)
     from ai_review.progress_assets import build_assets
-    repositories = [r for r in store().repos(public=True) if r['server_id'] == target.id]
-    return send_file(build_assets(repositories), mimetype='application/zip', as_attachment=True,
+    state = store()
+    repositories = [r for r in state.repos(public=True) if r['server_id'] == target.id]
+    config = state.config()
+    bundle = build_assets(repositories, review_commands=config['enabled'] and config['engine'] == 'pr_agent')
+    return send_file(bundle, mimetype='application/zip', as_attachment=True,
                      download_name=f'gitea-review-progress-{target.id}.zip')
 
 

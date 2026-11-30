@@ -10,3 +10,7 @@
 .ai-review-progress[data-status="failed"] .air-status, .ai-review-progress[data-status="incomplete"] .air-status, .ai-review-progress[data-status="interrupted"] .air-status, .ai-review-progress[data-status="publish_unknown"] .air-status { color: var(--color-warning-text, #9c640c); }
 .ai-review-progress[data-status="succeeded"] .air-status { color: var(--color-success-text, #218455); }
 @media (max-width: 600px) { .ai-review-progress { padding: 12px; } .ai-review-progress .air-heading { align-items: flex-start; } .ai-review-progress .air-metrics { flex-direction: column; align-items: flex-start; gap: 3px; } }
+
+.ai-review-progress .air-retry { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-inline-start: 12px; max-width: calc(100% - 12px); vertical-align: middle; }
+.ai-review-progress .air-retry[hidden] { display: none; }
+.ai-review-progress .air-retry button { margin: 0; }
