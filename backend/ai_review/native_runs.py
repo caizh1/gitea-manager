@@ -32,6 +32,7 @@ def migrate(connection):
             pending INTEGER NOT NULL, partial INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS native_runs_created ON native_review_runs(created,id);
         CREATE INDEX IF NOT EXISTS native_runs_repository ON native_review_runs(repository,created,id);
+        CREATE INDEX IF NOT EXISTS native_runs_pr_created ON native_review_runs(repository,number,created,id);
         CREATE INDEX IF NOT EXISTS native_runs_pending ON native_review_runs(next_check)
             WHERE next_check IS NOT NULL;
         CREATE VIEW IF NOT EXISTS review_task_index AS
@@ -39,6 +40,16 @@ def migrate(connection):
             UNION ALL
             SELECT id,repository,number,status,created,1 AS native FROM native_review_runs;
     """)
+    columns = {row[1] for row in connection.execute('PRAGMA table_info(native_review_runs)')}
+    if 'report_sha256' not in columns:
+        connection.execute("ALTER TABLE native_review_runs ADD COLUMN report_sha256 TEXT NOT NULL DEFAULT ''")
+    if 'progress_epoch' not in columns:
+        connection.execute('ALTER TABLE native_review_runs ADD COLUMN progress_epoch INTEGER')
+    # 升级前只收到了运行回执、没有采到 Docker 日志的 PR 也需要首次同步。
+    connection.execute('''INSERT OR IGNORE INTO native_progress_prs(repository,number)
+                          SELECT DISTINCT repository,number FROM native_review_runs''')
+    connection.execute('''INSERT OR IGNORE INTO pr_state(repository,number,generation,signature)
+                          SELECT DISTINCT repository,number,0,'[{},0,0,false]' FROM native_review_runs''')
 
 
 def pr_url(repo, number):
@@ -72,6 +83,7 @@ def writer_alive(folder, boot):
 
 def import_records(store, folder, paused=lambda: False):
     from .common import digest
+    from .native_progress import request_sync
     for path in folder.glob('*.json'):
         if paused():
             break
@@ -102,12 +114,12 @@ def import_records(store, folder, paused=lambda: False):
                 pending = bool(run.get('pending'))
                 next_check = now if run['state'] == 'publish_unknown' and pending else None
                 ident = JOB_PREFIX + run['id']
-                c.execute('''INSERT INTO native_review_runs
+                changed = c.execute('''INSERT INTO native_review_runs
                     (id,repository,number,status,created,updated,finished,target_head,access_scope,
-                     pr_url,comment,bot,next_check,pending,partial) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     pr_url,comment,bot,next_check,pending,partial,report_sha256) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(id) DO UPDATE SET status=excluded.status,updated=excluded.updated,
                         finished=excluded.finished,target_head=excluded.target_head,comment=excluded.comment,
-                        next_check=excluded.next_check,pending=excluded.pending,partial=excluded.partial
+                        next_check=excluded.next_check,pending=excluded.pending,partial=excluded.partial,report_sha256=excluded.report_sha256
                     WHERE native_review_runs.status='running' AND
                         (excluded.status!='running' OR native_review_runs.target_head!=excluded.target_head
                          OR native_review_runs.comment IS NOT excluded.comment
@@ -115,7 +127,9 @@ def import_records(store, folder, paused=lambda: False):
                          OR native_review_runs.partial!=excluded.partial)''',
                           (ident, repo['id'], run['number'], run['state'], started, finished or now,
                            finished, run['head'], encode(repo.get('access_scope') or {}), pr_url(repo, run['number']),
-                           comment, bot, next_check, pending, bool(run.get('partial'))))
+                           comment, bot, next_check, pending, bool(run.get('partial')), run.get('report_sha256', ''))).rowcount
+                if changed:
+                    request_sync(c, repo['id'], run['number'])
             if run['state'] != 'running':
                 path.unlink(missing_ok=True)
         except (ValueError, KeyError, TypeError, ReviewError) as exc:
@@ -126,6 +140,7 @@ def import_records(store, folder, paused=lambda: False):
 
 def confirm_publication(store, paused):
     from .authorization import guarded_client
+    from .native_progress import request_sync
     with closing(store.connect()) as c:
         rows = c.execute('''SELECT * FROM native_review_runs WHERE next_check<=?
                              ORDER BY next_check LIMIT 5''', (time.time(),)).fetchall()
@@ -159,6 +174,7 @@ def confirm_publication(store, paused):
                 state = 'partial' if row['partial'] else 'succeeded'
                 c.execute('UPDATE native_review_runs SET comment=?,status=?,updated=?,next_check=NULL WHERE id=?',
                           (comment, state, now, row['id']))
+                request_sync(c, row['repository'], row['number'])
             else:
                 next_check = now + 300 if now - row['created'] < 86400 else None
                 c.execute('UPDATE native_review_runs SET next_check=? WHERE id=?', (next_check, row['id']))

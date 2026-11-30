@@ -21,7 +21,7 @@ DEFAULTS = {**BATCH_DEFAULTS, **THINKING_DEFAULTS, **PR_AGENT_BUDGETS,
             'api_key': '', 'revision': 1, 'max_concurrent_reviews': 5, 'debounce_seconds': 20,
             'execution_revision': 1}
 ACTIVE = ('queued', 'running', 'publishing', 'recovering')
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 
 
 class Store:

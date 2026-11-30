@@ -91,6 +91,9 @@ def comment_body(payload):
     lifecycle = {'merged': 'PR 已合并 · ', 'closed': 'PR 已关闭 · '}.get(payload.get('pr_status'), '')
     text = SUMMARY_MARK + '\n' + DATA_PREFIX + encoded + ' -->\n### AI Code Review · ' + lifecycle + payload['label']
     if payload.get('review_engine') == 'pr_agent_native':
+        fragment = payload.get('review_fragment') or ''
+        if payload.get('status') == 'succeeded' and re.fullmatch(r'issuecomment-[1-9][0-9]*', fragment):
+            text += f'\n\n[查看审查报告](#{fragment})'
         return text
     text += '\n\n' + prose(payload['detail'])
     text += '\n\n审查版本：`' + (payload['head'] or '等待读取') + '`。'

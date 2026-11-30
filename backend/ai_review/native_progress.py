@@ -1,5 +1,6 @@
 """将原生 PR-Agent 的运行证据投影为 Gitea 状态评论。"""
 import contextlib
+from hashlib import sha256
 import json
 import logging
 import re
@@ -7,6 +8,7 @@ import time
 
 from .common import ReviewError, digest, encode
 from .gitea import pr_status
+from .native_runs import JOB_PREFIX
 from .pr_agent_signals import RETENTION, SHA, is_report, pr_locator, report_fingerprint, timestamp
 
 LABELS = {
@@ -21,6 +23,7 @@ LABELS = {
 UPDATE_NOTICE = re.compile(
     r'\*\*\[(?:持续更新的审查|Persistent Review)\]\((https?://[^\s()]+)#issuecomment-([1-9][0-9]*)\)\*\*'
     r' (?:已更新至最新提交|updated to latest commit) (https?://[^\s]+)')
+RUN_MARKER = re.compile(r'(?m)^<!-- pr-agent:review:(?:full|incremental) -->\n<!-- manager-pr-agent-run:([a-f0-9]{32}) -->$')
 
 
 def migrate(connection):
@@ -41,13 +44,17 @@ def migrate(connection):
     ''')
 
 
+def request_sync(connection, repository, number):
+    connection.execute('''INSERT INTO native_progress_prs(repository,number) VALUES (?,?)
+            ON CONFLICT(repository,number) DO UPDATE SET next_at=0''', (repository, number))
+    connection.execute('''INSERT INTO pr_state(repository,number,generation,signature) VALUES (?,?,0,'[{},0,0,false]')
+            ON CONFLICT(repository,number) DO UPDATE SET progress_seq=progress_seq+1''', (repository, number))
+
+
 def insert_signal(connection, repository, number, key, value):
     if connection.execute('INSERT OR IGNORE INTO native_progress_signals VALUES (?,?,?,?,?)',
                           (repository, number, key, value['at'], encode(value))).rowcount:
-        connection.execute('''INSERT INTO native_progress_prs(repository,number) VALUES (?,?)
-            ON CONFLICT(repository,number) DO UPDATE SET next_at=0''', (repository, number))
-        connection.execute('''INSERT INTO pr_state(repository,number,generation,signature) VALUES (?,?,0,'[{},0,0,false]')
-            ON CONFLICT(repository,number) DO UPDATE SET progress_seq=progress_seq+1''', (repository, number))
+        request_sync(connection, repository, number)
 
 
 def owns_progress(repo, config):
@@ -84,10 +91,13 @@ def read_revision_events(client, number):
 
 
 def published_reports(rows, bot, belongs):
+    if type(bot) is not int or bot <= 0:
+        return []
     reports = {}
     notices = []
     for row in rows:
-        if (row.get('type', 'comment') != 'comment' or type(row.get('id')) is not int or (row.get('user') or {}).get('id') != bot
+        if (row.get('type', 'comment') != 'comment' or type(row.get('id')) is not int or row['id'] <= 0
+                or (row.get('user') or {}).get('id') != bot
                 or not belongs(row)):
             continue
         body = row.get('body', '')
@@ -109,6 +119,11 @@ def published_reports(rows, bot, belongs):
         input_clipped = re.search(r'(?m)^⚠️ \*\*Review coverage:\*\* The following files ', body)
         reports[row['id']] = {'id': row['id'], 'at': changed, 'created': created, 'fingerprint': report_fingerprint(body),
                               'partial': bool(chunk_failure or input_clipped or len(body) == 65000 and body.endswith('...'))}
+        marker = RUN_MARKER.search('\n'.join(body.splitlines()[:6]))
+        if marker:
+            reports[row['id']]['run'] = JOB_PREFIX + marker[1]
+        else:
+            reports[row['id']]['body_sha256'] = sha256(body.encode()).hexdigest()
     proofs = list(reports.values())
     for report_id, receipt_id, at, head in notices:
         report = reports.get(report_id)
@@ -118,12 +133,74 @@ def published_reports(rows, bot, belongs):
     return proofs
 
 
-def project(signals, reports, previous, head, epoch, epoch_at, source, timeout, now):
+def unmatched_starts(starts, finishes):
+    """每条结束追踪只认领一条开工，保留重叠命令中未结束的开工。"""
+    unmatched = starts.copy()
+    for ended in sorted(finishes, key=lambda row: (row['at'], row['began'])):
+        matched = next((at for at in unmatched if ended['began'] <= at <= ended['at']), None)
+        if matched is not None:
+            unmatched.remove(matched)
+    return unmatched
+
+
+def recorded_progress(run, reports, starts, finishes, previous, head, epoch, epoch_at, source, timeout, now):
+    """回执与报告以运行编号关联。仅用同一执行器的时间判断是否另有更新的命令。"""
+    if not run or not head or run['target_head'] != head or run['progress_epoch'] not in (None, epoch):
+        return None
+    began, finished = run['created'], run['finished']
+    # 命令追踪先开始，再创建运行记录，最后才输出开工日志。迟到的旧结束事件不能盖过重审。
+    if (any(row['began'] > began for row in finishes)
+            or (finished and any(at > finished for at in starts))):
+        return None
+    if finished and sum(began <= at <= finished for at in starts) > 1:
+        if any(at >= began for at in unmatched_starts(starts, finishes)):
+            return None
+    if not finished and run['status'] != 'running' and any(at >= began for at in unmatched_starts(starts, finishes)):
+        return None
+    same_epoch = previous.get('head') == head and previous.get('epoch') == epoch
+    if same_epoch and previous.get('started') and finished and previous['started'] > finished:
+        return None
+    if (previous and not same_epoch and (previous.get('attempt') == run['id']
+            or previous.get('started') and began <= previous['started'] <= (finished or now))):
+        return None
+
+    report = next((row for row in reports if row['id'] == run['comment'] and not row.get('receipt')), None)
+    # 这两个时间都来自 Gitea。旧评论在同一秒内新建时，按单调的时间线编号区分先后。
+    if epoch and run['progress_epoch'] is None:
+        if report and (report['at'] < epoch_at or report['at'] == epoch_at and report['id'] <= epoch):
+            return None
+        if not report and began < epoch_at:
+            return None
+    view = dict(head=head, epoch=epoch, started=began, finished=finished, attempt=run['id'], state='publish_unknown')
+    if run['status'] == 'running':
+        if source and now - source['checked'] < 15 and 0 < source['started'] <= began and now - began < timeout:
+            view['state'] = 'running'
+    elif run['status'] == 'failed':
+        view['state'] = 'failed'
+    elif run['status'] in ('succeeded', 'partial') and report:
+        if (report.get('run') == run['id'] or not report.get('run') and run['report_sha256']
+                and run['report_sha256'] == report.get('body_sha256')):
+            view.update(state='partial' if run['status'] == 'partial' or report['partial'] else 'succeeded', report=report)
+        elif not report.get('run') and not run['report_sha256']:
+            # 达到长度上限的旧报告可能放不下运行标记，保留原有输出指纹与回执核对。
+            return None
+    return view
+
+
+def project(signals, reports, previous, head, epoch, epoch_at, source, timeout, now, *, run=None, live_reports=None):
     """以命令开始时间取最新一轮。用发布回读证明有结果，用运行追踪证明已结束。"""
     version_changed = bool(previous and (previous.get('epoch') != epoch or previous.get('head') != head))
     starts = sorted(row['at'] for row in signals if row['kind'] == 'start')
     previous_start = previous.get('started') if version_changed and not previous.get('finished') else None
     finishes = sorted((row for row in signals if row['kind'] == 'finish'), key=lambda row: row['began'])
+    recorded = recorded_progress(run, reports if live_reports is None else live_reports, starts, finishes,
+                                 previous, head, epoch, epoch_at, source, timeout, now)
+    if recorded is not None:
+        return recorded
+    # 带运行编号的回执只能证明自己的运行。旧缓存可能还没有解析出同条评论上的编号。
+    if run is not None:
+        marked = {(row['id'], row['at'], row['fingerprint']) for row in reports if row.get('run')}
+        reports = [row for row in reports if (row['id'], row['at'], row['fingerprint']) not in marked]
     results = [row for row in signals if row['kind'] == 'result']
     start = max((at for at in starts if at >= epoch_at and at != previous_start), default=0)
     finish = next((row for row in reversed(finishes) if row['began'] >= epoch_at), None)
@@ -132,19 +209,15 @@ def project(signals, reports, previous, head, epoch, epoch_at, source, timeout, 
     same_version = previous.get('epoch') == epoch and previous.get('head') == head
     if same_version and previous.get('report'):
         view['report'] = previous['report']
-    if (same_version and previous.get('state') in ('succeeded', 'partial', 'failed')
-            and not start and not finish):
-        return dict(previous)
+    if same_version and not start and not finish:
+        if previous.get('state') == 'running':
+            return dict(previous, state='publish_unknown')
+        if (previous.get('state') in ('publish_unknown', 'failed')
+                or previous.get('state') in ('succeeded', 'partial') and not previous.get('report', {}).get('run')):
+            return dict(previous)
 
     if finish and start and finish['began'] < start:
-        # 每条结束追踪至多认领一次开工。先为较早结束的区间分配，
-        # 防止一条旧追踪同时吞掉它自己和后来一次审查的开工。
-        unmatched = starts.copy()
-        for ended in sorted(finishes, key=lambda row: (row['at'], row['began'])):
-            matched = next((at for at in unmatched if ended['began'] <= at <= ended['at']), None)
-            if matched is not None:
-                unmatched.remove(matched)
-        if start in unmatched:
+        if start in unmatched_starts(starts, finishes):
             finish = None
     if not finish:
         if start:
@@ -217,9 +290,10 @@ def project(signals, reports, previous, head, epoch, epoch_at, source, timeout, 
             other = next((row for row in finishes if row['began'] <= output['at'] <= row['at']), None)
             if other:
                 candidates = [row for row in candidates if row['at'] > int(other['at'])]
-    if (same_version and previous.get('attempt') != finish['span']
-            and previous.get('report') in candidates):
-        candidates.remove(previous['report'])
+    prior = previous.get('report')
+    if same_version and previous.get('attempt') != finish['span'] and prior:
+        candidates = [row for row in candidates if (row['id'], row['at'], row.get('receipt'))
+                      != (prior['id'], prior['at'], prior.get('receipt'))]
     if required_receipts > 1:
         # 普通评论的更新时间与随后的通知可能是同一次编辑。只计独立创建和通知。
         creations = {row['id'] for row in candidates if row.get('created', 0) >= int(result['at'])}
@@ -234,6 +308,7 @@ def project(signals, reports, previous, head, epoch, epoch_at, source, timeout, 
 
 def payload_for(repo, number, state, view, lifecycle):
     status = view['state']
+    report_id = (view.get('report') or {}).get('id') if status in ('succeeded', 'partial') else None
     return {
         'version': 1, 'repository_id': repo['repo_id'], 'repository': repo['repo_name'], 'number': number,
         'job': digest([repo['id'], number, view['attempt']])[:32], 'generation': state['generation'],
@@ -245,7 +320,8 @@ def payload_for(repo, number, state, view, lifecycle):
         'received_at': view['started'], 'started_at': view['started'], 'finished_at': view['finished'],
         'lease_until': view['lease_until'], 'checked_at': view['verified_at'],
         'elapsed_seconds': None, 'units_completed': 0, 'units_total': None,
-        'findings': None, 'coverage': None, 'review_id': None, 'review_fragment': '',
+        'findings': None, 'coverage': None, 'review_id': None,
+        'review_fragment': f'issuecomment-{report_id}' if report_id else '',
     }
 
 
@@ -292,6 +368,10 @@ class NativeProgress:
                                        AND at>? ORDER BY at DESC LIMIT 256''',
                                     (repository, number, time.time() - RETENTION)).fetchall()
                     source = c.execute('SELECT * FROM native_progress_source WHERE id=1').fetchone()
+                    runs = c.execute('''SELECT id,target_head,bot,created,finished,status,comment,report_sha256,progress_epoch
+                        FROM native_review_runs WHERE repository=? AND number=? ORDER BY created DESC,id DESC LIMIT 2''',
+                                     (repository, number)).fetchall()
+                    run = runs[0] if runs and (len(runs) == 1 or runs[0]['created'] != runs[1]['created']) else None
                 if not old:
                     return False
                 previous = json.loads(old['view'])
@@ -314,7 +394,8 @@ class NativeProgress:
                         sightings.append(report)
                 sightings = sorted(sightings, key=lambda row: row['at'])[-16:]
                 view = project([json.loads(row['value']) for row in sig], sightings, previous, head, epoch, epoch_at, source,
-                               max(60, config['review_timeout_seconds']), now)
+                               max(60, config['review_timeout_seconds']), now,
+                               run=run if run and run['bot'] == repo['bot_id'] else None, live_reports=reports)
                 if not repo['enabled'] or not config['enabled']:
                     view['state'] = 'stopped'
                 elif not head:
@@ -343,6 +424,9 @@ class NativeProgress:
                         self.defer(repository, number)
                         return False
                 with self.store.tx() as c:
+                    if run and view['attempt'] == run['id']:
+                        c.execute('UPDATE native_review_runs SET progress_epoch=? WHERE id=? AND progress_epoch IS NULL',
+                                  (epoch, run['id']))
                     c.execute('''UPDATE native_progress_prs SET view=?,next_at=CASE WHEN
                         EXISTS(SELECT 1 FROM pr_state WHERE repository=? AND number=? AND progress_seq=?) THEN ? ELSE 0 END,
                         error='' WHERE repository=? AND number=?''',

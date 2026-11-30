@@ -3,6 +3,7 @@ import asyncio
 from contextvars import ContextVar
 import fcntl
 from functools import wraps
+from hashlib import sha256
 import json
 import logging
 import os
@@ -93,6 +94,9 @@ class ReviewRun:
         # 仍可从这次直接写入的回执确认发布。
         if len(body) + len(marker) <= self.provider.max_comment_chars:
             body = body[:match.end()] + marker + body[match.end():]
+            self.record.pop('report_sha256', None)
+        else:
+            self.record['report_sha256'] = sha256(body.encode()).hexdigest()
         self.record.update(pending=True, rejected=False)
         self.update_coverage()
         self.record['partial'] |= ('**Review coverage:**' in body or
