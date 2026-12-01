@@ -122,9 +122,13 @@ def update_server(sid):
     if not data:
         return jsonify({'error': 'No data'}), 400
 
-    from models import ApprovalPolicy
+    from models import ApprovalPolicy, MirrorConfig
     binding_fields = ('host', 'ssh_port', 'ssh_user', 'gitea_container', 'gitea_port', 'gitea_url')
     if any(f in data and data[f] != getattr(s, f) for f in binding_fields):
+        if MirrorConfig.query.filter(
+            (MirrorConfig.source_server_id == sid) | (MirrorConfig.target_server_id == sid)
+        ).first():
+            return jsonify({'error': '该实例仍有镜像配置，请先解除镜像再修改实例连接'}), 409
         if ApprovalPolicy.query.filter(ApprovalPolicy.server_id == sid,
                 ~ApprovalPolicy.mode.in_(('draft', 'disabled'))).first():
             return jsonify({'error': '请先停用并卸载此实例的审批组件，再修改连接身份，避免门禁关联到其他实例'}), 409
@@ -142,8 +146,12 @@ def update_server(sid):
 @server_bp.route('/servers/<int:sid>', methods=['DELETE'])
 @login_required
 def delete_server(sid):
-    from models import Backup, RestoreTask, PolicyBatch, PolicyTemplate, ApprovalPolicy
+    from models import Backup, RestoreTask, PolicyBatch, PolicyTemplate, ApprovalPolicy, MirrorConfig
     s = GiteaServer.query.get_or_404(sid)
+    if MirrorConfig.query.filter(
+        (MirrorConfig.source_server_id == sid) | (MirrorConfig.target_server_id == sid)
+    ).first():
+        return jsonify({'error': '该实例仍有镜像配置，请先解除镜像'}), 409
     if ApprovalPolicy.query.filter_by(server_id=sid).first():
         return jsonify({'error': '该实例仍有审批配置，请先停用并卸载组件、删除配置；审计历史将保留'}), 409
     if PolicyBatch.query.filter(PolicyBatch.server_id == sid, PolicyBatch.status.in_(('preview_queued', 'previewing', 'apply_queued', 'applying'))).first():

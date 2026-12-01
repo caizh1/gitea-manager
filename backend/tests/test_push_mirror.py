@@ -13,7 +13,7 @@ from flask import Flask
 from models import db, GiteaServer, MirrorAuditLog, MirrorConfig, MirrorRepoStatus
 from routes.mirror_routes import create_mirror as create_mirror_route
 from routes.mirror_routes import setup_mirror as setup_mirror_route
-from services.mirror_service import MirrorServiceError, PUSH_MIRROR_MODE, _ensure_target_repo, setup_mirror, sync_mirror
+from services.mirror_service import PUSH_MIRROR_MODE, setup_mirror, sync_mirror
 
 
 class FakeResponse:
@@ -183,17 +183,26 @@ class PushMirrorTestCase(unittest.TestCase):
         self.assertFalse(create_call['json']['private'])
 
     def test_renamed_private_source_rejects_existing_public_target(self):
+        config = self.add_config()
+        status = MirrorRepoStatus(mirror_config_id=config.id, repo_name='org/old',
+                                  source_repo_id=1, target_repo_id=91, remote_name='backup')
+        db.session.add(status)
+        db.session.commit()
+
         def fake_request(method, url, headers=None, timeout=None, **kwargs):
             path = urlparse(url).path
-            if path == '/api/v1/repos/org/new':
-                return FakeResponse(200, {'id': 91, 'private': False})
+            if path == '/api/v1/repos/search':
+                return FakeResponse(200, {'data': [{'id': 1, 'full_name': 'org/new', 'private': True}]})
             if path == '/api/v1/repositories/91':
                 return FakeResponse(200, {'id': 91, 'private': False, 'clone_url': 'http://backup.local/org/new.git'})
+            if path == '/api/v1/repos/org/new/push_mirrors':
+                return FakeResponse(200, [{'remote_name': 'backup', 'remote_address': 'http://backup.local/org/new.git'}])
             return FakeResponse(500, {}, f'unexpected {method} {url}')
 
-        with patch('services.mirror_service.requests.request', side_effect=fake_request):
-            with self.assertRaisesRegex(MirrorServiceError, '可见性比源仓库更开放'):
-                _ensure_target_repo(self.target, {'full_name': 'org/new', 'private': True}, old_full_name='org/old')
+        with patch('services.mirror_service.requests.request', side_effect=fake_request) as request:
+            setup_mirror(config.id)
+        self.assertIn('可见性比源仓库更开放', status.error_msg)
+        self.assertTrue(all(call.args[0] == 'GET' for call in request.call_args_list))
 
     def test_setup_push_mirror_records_repo_failure_details(self):
         config = self.add_config()
@@ -210,6 +219,8 @@ class PushMirrorTestCase(unittest.TestCase):
                 }]})
             if host == 'backup.local' and path == '/api/v1/repos/org/repo':
                 return FakeResponse(403, {}, 'target token cannot read repo')
+            if host == 'backup.local' and path == '/api/v1/user':
+                return FakeResponse(200, {'login': 'mirrorbot'})
             return FakeResponse(500, {}, f'unexpected {method} {url}')
 
         with patch('services.mirror_service.requests.request', side_effect=fake_request):
@@ -224,11 +235,83 @@ class PushMirrorTestCase(unittest.TestCase):
         self.assertEqual(repo.status, 'failed')
         self.assertIn('target token cannot read repo', repo.error_msg)
 
+    def test_setup_detaches_unrecorded_old_remote_at_occupied_path(self):
+        config = self.add_config()
+        address = 'http://backup.local/org/repo.git'
+
+        def fake_request(method, url, headers=None, timeout=None, **kwargs):
+            api = urlparse(url)
+            if api.hostname == 'backup.local' and api.path == '/api/v1/user':
+                return FakeResponse(200, {'login': 'backup-bot'})
+            if api.hostname == 'backup.local' and api.path == '/api/v1/repos/org/repo':
+                return FakeResponse(200, {'id': 25, 'full_name': 'org/repo', 'clone_url': address})
+            if api.path.endswith('/repos/search'):
+                return FakeResponse(200, {'data': [{'id': 1, 'full_name': 'org/repo'}]})
+            if api.path.endswith('/push_mirrors') and method == 'GET':
+                return FakeResponse(200, [
+                    {'remote_name': 'old-shared', 'remote_address': address},
+                    {'remote_name': 'unrelated', 'remote_address': 'http://other.local/org/repo.git'},
+                ])
+            if api.path.endswith('/push_mirrors/old-shared') and method == 'DELETE':
+                return FakeResponse(204)
+            return FakeResponse(500, {}, f'unexpected {method} {url}')
+
+        with patch('services.mirror_service.requests.request', side_effect=fake_request) as request:
+            setup_mirror(config.id)
+
+        status = MirrorRepoStatus.query.filter_by(mirror_config_id=config.id).one()
+        self.assertEqual(status.status, 'target_conflict')
+        self.assertEqual(status.target_repo_id, 0)
+        writes = [(call.args[0], urlparse(call.args[1]).path)
+                  for call in request.call_args_list if call.args[0] != 'GET']
+        self.assertEqual(writes, [('DELETE', '/api/v1/repos/org/repo/push_mirrors/old-shared')])
+
+    def test_retry_preserves_target_created_before_source_read_failed(self):
+        config = self.add_config()
+        target = {'id': 99, 'full_name': 'org/repo', 'clone_url': 'http://backup.local/org/repo.git'}
+        repo_created = False
+        mirror_count = 0
+
+        def fake_request(method, url, headers=None, timeout=None, **kwargs):
+            nonlocal repo_created, mirror_count
+            api = urlparse(url)
+            if api.hostname == 'backup.local':
+                if api.path.endswith('/user'):
+                    return FakeResponse(200, {'login': 'backup-bot'})
+                if api.path.endswith('/orgs/org'):
+                    return FakeResponse(200, {})
+                if api.path.endswith('/repos/org/repo'):
+                    return FakeResponse(200, target) if repo_created else FakeResponse(404)
+                if api.path.endswith('/org/org/repos') and not repo_created:
+                    repo_created = True
+                    return FakeResponse(201, target)
+            elif api.path.endswith('/repos/search'):
+                return FakeResponse(200, {'data': [{'id': 1, 'full_name': 'org/repo'}]})
+            elif api.path.endswith('/push_mirrors'):
+                if method == 'GET':
+                    mirror_count += 1
+                    return FakeResponse(503) if mirror_count == 1 else FakeResponse(200, [])
+                return FakeResponse(201, {'remote_name': 'backup'})
+            elif api.path.endswith('/push_mirrors-sync'):
+                return FakeResponse(200, {})
+            return FakeResponse(500, {}, f'unexpected {method} {url}')
+
+        with patch('services.mirror_service.requests.request', side_effect=fake_request):
+            setup_mirror(config.id)
+            status = MirrorRepoStatus.query.filter_by(mirror_config_id=config.id).one()
+            self.assertEqual(status.status, 'failed')
+            setup_mirror(config.id)
+
+        self.assertEqual(status.status, 'success')
+        self.assertEqual(status.target_repo_id, 99)
+
     def test_manual_sync_uses_source_push_mirror_sync_api(self):
         config = self.add_config()
         db.session.add(MirrorRepoStatus(
             mirror_config_id=config.id,
             repo_name='org/repo',
+            source_repo_id=1,
+            target_repo_id=99,
             status='success',
             sync_mode=PUSH_MIRROR_MODE,
             remote_name='backup',
@@ -239,6 +322,12 @@ class PushMirrorTestCase(unittest.TestCase):
 
         def fake_request(method, url, headers=None, timeout=None, **kwargs):
             calls.append({'method': method, 'url': url})
+            if url.endswith('/repositories/1'):
+                return FakeResponse(200, {'id': 1, 'full_name': 'org/repo', 'private': True})
+            if url.endswith('/repositories/99'):
+                return FakeResponse(200, {'id': 99, 'full_name': 'org/repo', 'private': True})
+            if url.endswith('/push_mirrors'):
+                return FakeResponse(200, [{'remote_name': 'backup', 'remote_address': 'http://backup.local/org/repo.git'}])
             if url.endswith('/api/v1/repos/org/repo/push_mirrors-sync'):
                 return FakeResponse(200, {})
             return FakeResponse(500, {}, f'unexpected {method} {url}')

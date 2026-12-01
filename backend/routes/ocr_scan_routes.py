@@ -75,7 +75,7 @@ def public_task(task, repo, detail=False):
     return result
 
 
-def specification(state, data):
+def specification(state, data, original_binding_id=None):
     targets = data.get('targets')
     if not isinstance(targets, list) or not 1 <= len(targets) <= 50:
         raise ReviewError('请选择 1 至 50 个仓库分支')
@@ -97,7 +97,13 @@ def specification(state, data):
         instance = db.session.get(GiteaServer, repo['server_id'])
         if not instance:
             raise ReviewError('源实例不存在')
-        epochs[str(repo['server_id'])] = server_epoch(instance)
+        epoch = server_epoch(instance)
+        if original_binding_id is not None:
+            scope = require_resource('ai_repository', ident)
+            if (not scope or scope.archived or scope.binding_id != original_binding_id
+                    or scope.instance_epoch != epoch):
+                raise AccessError('扫描目标必须属于计划原组织', 404)
+        epochs[str(repo['server_id'])] = epoch
         result.append({'repository': ident, 'branch': branch})
     formats = data.get('formats', ['html'])
     mode = data.get('mode', 'inherit')
@@ -357,25 +363,46 @@ def plan_projection(row):
     rule = json.loads(row['recurrence'])
     spec = json.loads(row['specification'])
     spec.pop('budget', None)
-    return {'id': row['id'], 'enabled': bool(row['enabled']), 'specification': spec,
+    return {'id': row['id'], 'enabled': bool(row['enabled']), 'updated': row['updated'], 'specification': spec,
             'recurrence': rule, 'next_runs': occurrences(rule, time.time(), 3)}
+
+
+def plan_scope():
+    binding = current_binding()
+    return (set(review_repository_ids()), binding.id) if binding else (None, None)
+
+
+def plan_visible(row, allowed, binding_id):
+    return allowed is None or (
+        json.loads(row['actor']).get('binding_id') == binding_id
+        and all(t['repository'] in allowed for t in json.loads(row['specification'])['targets'])
+    )
+
+
+def require_plan(c, ident, scope):
+    row = c.execute('SELECT * FROM ocr_plans WHERE id=?', (ident,)).fetchone()
+    if not row or not plan_visible(row, *scope):
+        raise AccessError('计划不存在或无权访问', 404)
+    return row
 
 
 @ocr_scan_bp.get('/plans')
 def plans():
     state = store()
-    allowed = review_repository_ids()
-    actor = actor_snapshot(current_binding())
+    scope = plan_scope()
     with contextlib.closing(state.connect()) as c:
-        rows = [dict(row) for row in c.execute('SELECT * FROM ocr_plans ORDER BY updated DESC')]
-    items = []
-    for row in rows:
-        public = plan_projection(row)
-        owner = json.loads(row['actor'])
-        if allowed is None or (owner['binding_id'] == actor['binding_id'] and
-                               all(t['repository'] in allowed for t in public['specification']['targets'])):
-            items.append(public)
+        rows = c.execute('SELECT * FROM ocr_plans ORDER BY updated DESC').fetchall()
+    items = [plan_projection(row) for row in rows if plan_visible(row, *scope)]
     return jsonify(items=items)
+
+
+@ocr_scan_bp.get('/plans/<ident>')
+def plan_detail(ident):
+    state = store()
+    scope = plan_scope()
+    with contextlib.closing(state.connect()) as c:
+        row = require_plan(c, ident, scope)
+    return jsonify(plan_projection(row))
 
 
 @ocr_scan_bp.post('/plans/preview')
@@ -397,17 +424,57 @@ def save_plan():
     return jsonify(id=ident), 201
 
 
+@ocr_scan_bp.put('/plans/<ident>')
+def update_plan(ident):
+    state = store()
+    scope = plan_scope()
+    with contextlib.closing(state.connect()) as c:
+        row = require_plan(c, ident, scope)
+    data = payload()
+    if type(data.get('updated')) not in (int, float):
+        raise ReviewError('请重新打开计划后编辑')
+    # 平台管理员从全局视图编辑时，计划仍在原组织授权下执行。
+    original_binding_id = json.loads(row['actor']).get('binding_id') if scope[0] is None else None
+    spec = specification(state, data, original_binding_id)
+    rule = recurrence(data.get('recurrence'))
+    with state.tx() as c:
+        row = require_plan(c, ident, scope)
+        if row['updated'] != data['updated']:
+            raise AccessError('计划已被修改，请重新打开后再保存', 409)
+        previous = json.loads(row['recurrence'])
+        now = time.time()
+        fields = ('frequency', 'time', 'timezone', 'weekday') if rule['frequency'] == 'weekly' else ('frequency', 'time', 'timezone')
+        same_time = all(previous.get(key) == rule[key] for key in fields)
+        next_at = row['next_at'] if same_time else occurrences(rule, now)[0]
+        c.execute('UPDATE ocr_plans SET specification=?,recurrence=?,next_at=?,updated=? WHERE id=?',
+                  (json.dumps(spec), json.dumps(rule), next_at, now, ident))
+        saved = c.execute('SELECT * FROM ocr_plans WHERE id=?', (ident,)).fetchone()
+    return jsonify(plan_projection(saved))
+
+
 @ocr_scan_bp.patch('/plans/<ident>')
 def set_plan(ident):
     state, data = store(), payload()
     if type(data.get('enabled')) is not bool:
         raise ReviewError('请指定定时计划状态')
-    if not any(row['id'] == ident for row in plans().get_json()['items']):
-        raise AccessError('计划不存在或无权访问', 404)
+    scope = plan_scope()
     with state.tx() as c:
-        row = c.execute('SELECT * FROM ocr_plans WHERE id=?', (ident,)).fetchone()
+        row = require_plan(c, ident, scope)
         rule = json.loads(row['recurrence'])
         now = time.time()
         c.execute('UPDATE ocr_plans SET enabled=?,next_at=?,updated=? WHERE id=?',
                   (int(data['enabled']), occurrences(rule, now)[0], now, ident))
+    return jsonify(ok=True)
+
+
+@ocr_scan_bp.delete('/plans/<ident>')
+def delete_plan(ident):
+    state = store()
+    scope = plan_scope()
+    with state.tx() as c:
+        row = require_plan(c, ident, scope)
+        if 'updated' in request.args and row['updated'] != request.args.get('updated', type=float):
+            raise AccessError('计划已被修改，请核对后重新删除', 409)
+        # 既有批次自带快照。删除计划只停止未来触发，不清理已生成的任务和报告。
+        c.execute('DELETE FROM ocr_plans WHERE id=?', (ident,))
     return jsonify(ok=True)

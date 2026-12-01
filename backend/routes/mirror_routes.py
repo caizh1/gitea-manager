@@ -3,7 +3,7 @@ import threading
 from datetime import datetime
 from flask import Blueprint, request, jsonify
 from flask_login import login_required
-from models import db, MirrorAuditLog, MirrorConfig
+from models import db, GiteaServer, MirrorAuditLog, MirrorConfig
 from services.mirror_progress import mirror_progress_for_response
 from services.mirror_service import PUSH_MIRROR_MODE, is_deprecated_config
 
@@ -62,9 +62,17 @@ def create_mirror():
     if not data:
         return jsonify({'error': 'No data'}), 400
 
+    source_id, target_id = data.get('source_server_id'), data.get('target_server_id')
+    if type(source_id) is not int or type(target_id) is not int or source_id == target_id:
+        return jsonify({'error': '请选择两个不同的 Gitea 实例'}), 400
+    if not db.session.get(GiteaServer, source_id) or not db.session.get(GiteaServer, target_id):
+        return jsonify({'error': '源或目标 Gitea 实例不存在'}), 404
+    if MirrorConfig.query.filter_by(source_server_id=source_id, target_server_id=target_id, sync_mode=PUSH_MIRROR_MODE).first():
+        return jsonify({'error': '此来源与目标已有镜像配置'}), 409
+
     c = MirrorConfig(
-        source_server_id=data.get('source_server_id', 0),
-        target_server_id=data.get('target_server_id', 0),
+        source_server_id=source_id,
+        target_server_id=target_id,
         sync_mode=PUSH_MIRROR_MODE,
         sync_interval=data.get('sync_interval', 30),
         sync_on_commit=data.get('sync_on_commit', True),
@@ -100,7 +108,8 @@ def update_mirror(cid):
 def delete_mirror(cid):
     MirrorConfig.query.get_or_404(cid)
     from services.mirror_service import delete_mirror_config
-    return jsonify(delete_mirror_config(cid))
+    result = delete_mirror_config(cid)
+    return jsonify(result), 200 if result['ok'] else 409
 
 
 @mirror_bp.route('/mirrors/<int:cid>/setup', methods=['POST'])
@@ -169,3 +178,17 @@ def sync_repo(cid, repo_name):
     if success:
         return jsonify({'ok': True})
     return jsonify({'error': error}), 400
+
+
+@mirror_bp.route('/mirrors/<int:cid>/repositories/<int:repo_id>/target', methods=['PUT'])
+@login_required
+def set_repo_target(cid, repo_id):
+    MirrorConfig.query.get_or_404(cid)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': '请提供中心仓库路径'}), 400
+    from services.mirror_service import set_repo_target as change_target
+    success, error = change_target(cid, repo_id, data.get('target_path'))
+    if success:
+        return jsonify({'ok': True})
+    return jsonify({'error': error}), 409

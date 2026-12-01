@@ -1,4 +1,5 @@
 """用固定 OCR CLI 验证文件级持久化和多轮模型错误后恢复。"""
+import contextlib
 import importlib.util
 import json
 import os
@@ -39,6 +40,97 @@ def test_schedule_uses_explicit_timezone():
     from datetime import datetime, timezone
     now = datetime(2026, 11, 27, 5, 4, tzinfo=timezone.utc).timestamp()
     assert occurrences(plan, now, 3) == [now + 60 + week * 604800 for week in range(3)]
+
+
+@pytest.fixture
+def saved_plan():
+    from routes.ocr_scan_routes import ocr_scan_bp
+    from tests.test_organization_access import OrganizationAccessTest
+
+    access = OrganizationAccessTest()
+    access.setUp()
+    try:
+        base = '/api/ai-review/ocr/plans'
+        access.app.register_blueprint(ocr_scan_bp, url_prefix='/api/ai-review/ocr')
+        configuration = {'mode': 'inherit', 'formats': ['html'], 'targets': [{'repository': 1, 'branch': 'main'}],
+                         'recurrence': {'frequency': 'daily', 'time': '09:00', 'timezone': 'Asia/Shanghai'}}
+        response = access.request(base, 'post', configuration)
+        assert response.status_code == 201
+        ident = response.json['id']
+        yield access, ScanStore(access.state.path), base + '/' + ident, ident, configuration
+    finally:
+        access.tearDown()
+        access.doCleanups()
+
+
+def test_edit_and_delete_plan_only_change_future_schedule(saved_plan):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    access, store, path, ident, original = saved_plan
+    with contextlib.closing(store.connect()) as c:
+        due = c.execute('SELECT next_at FROM ocr_plans WHERE id=?', (ident,)).fetchone()['next_at']
+    store.schedule(due)
+    with store.tx() as c:
+        old_task = c.execute('SELECT id FROM ocr_targets').fetchone()['id']
+        update(c, old_task, state='running')
+    before = store.target(old_task)
+
+    assert access.request(path, 'patch', {'enabled': False}).status_code == 200
+    revision = access.request(path).json['updated']
+    new_rule = {'frequency': 'weekly', 'weekday': 3, 'time': '12:30', 'timezone': 'UTC', 'force': True}
+    changes = dict(original, updated=revision, recurrence=new_rule, mode='custom', formats=['html', 'sarif'],
+                   targets=[{'repository': 1, 'branch': 'release'}])
+    assert access.request(path, 'put', dict(changes, recurrence={'time': 'bad'})).status_code == 400
+    response = access.request(path, 'put', changes)
+    assert response.status_code == 200
+    assert response.json['id'] == ident and response.json['enabled'] is False
+    assert response.json['recurrence'] == new_rule
+    assert access.request(path, 'put', changes).status_code == 409
+    assert access.request(f'{path}?updated={revision}', 'delete').status_code == 409
+    assert store.target(old_task) == before
+
+    with contextlib.closing(store.connect()) as c:
+        due = c.execute('SELECT next_at FROM ocr_plans WHERE id=?', (ident,)).fetchone()['next_at']
+    local = datetime.fromtimestamp(due, ZoneInfo('UTC'))
+    assert (local.weekday(), local.hour, local.minute) == (3, 12, 30)
+    store.schedule(due)
+    with contextlib.closing(store.connect()) as c:
+        assert c.execute('SELECT count(*) FROM ocr_targets').fetchone()[0] == 1
+
+    assert access.request(path, 'patch', {'enabled': True}).status_code == 200
+    with contextlib.closing(store.connect()) as c:
+        due = c.execute('SELECT next_at FROM ocr_plans WHERE id=?', (ident,)).fetchone()['next_at']
+    store.schedule(due)
+    with contextlib.closing(store.connect()) as c:
+        new_task = c.execute('SELECT id FROM ocr_targets WHERE branch=?', ('release',)).fetchone()['id']
+    queued = store.target(new_task)
+    assert queued['state'] == 'queued' and queued['plan'] == ident
+    assert queued['specification']['mode'] == 'custom' and queued['specification']['formats'] == ['html', 'sarif']
+    assert queued['specification']['force'] is True and queued['actor'] == before['actor']
+
+    assert access.request(path, 'delete').status_code == 200
+    assert access.request(path).status_code == 404
+    store.schedule(due + 8 * 86400)
+    with contextlib.closing(store.connect()) as c:
+        assert c.execute('SELECT count(*) FROM ocr_targets').fetchone()[0] == 2
+    assert store.target(old_task) == before and store.target(new_task) == queued
+
+
+def test_plan_edits_respect_binding_and_csrf(saved_plan):
+    access, _, path, _, original = saved_plan
+    revision = access.request(path).json['updated']
+    changes = dict(original, updated=revision)
+    for verb in ('get', 'put', 'delete'):
+        assert access.request(path, verb, changes if verb == 'put' else None,
+                              client=access.admin, binding=2).status_code == 404
+    assert access.client.delete(path, headers={'X-Organization-ID': '1'}, base_url='https://localhost').status_code == 403
+
+    foreign = dict(changes, targets=[{'repository': 2, 'branch': 'main'}])
+    assert access.request(path, 'put', foreign, client=access.admin, binding=None).status_code == 404
+    assert access.request(path).json['updated'] == revision
+    assert access.request(path, 'put', changes, client=access.admin, binding=None).status_code == 200
+    assert access.request(path).json['specification']['targets'] == original['targets']
 
 
 def test_merge_resume_checkpoints_never_uses_empty_latest(tmp_path):

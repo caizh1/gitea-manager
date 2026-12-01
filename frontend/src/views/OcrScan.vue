@@ -3,17 +3,17 @@
     <header class="ocr-heading">
       <div>
         <el-breadcrumb separator="/">
-          <el-breadcrumb-item :to="home">整仓扫描</el-breadcrumb-item>
-          <el-breadcrumb-item v-if="section !== 'workbench'">{{ titles[section] }}</el-breadcrumb-item>
+          <el-breadcrumb-item :to="workbenchLink">整仓扫描</el-breadcrumb-item>
+          <el-breadcrumb-item v-if="section !== 'workbench'">{{ pageTitle }}</el-breadcrumb-item>
         </el-breadcrumb>
-        <h1>{{ titles[section] }}</h1>
+        <h1>{{ pageTitle }}</h1>
       </div>
       <div class="ocr-actions" v-if="section === 'workbench'">
         <el-button type="primary" @click="go('new')">新建扫描</el-button>
         <el-button @click="go('new', { schedule: '1' })">新建定时计划</el-button>
         <el-button v-if="isPlatformAdmin" @click="go('models')">模型配置</el-button>
       </div>
-      <el-button v-else @click="$router.push(home)">返回工作台</el-button>
+      <el-button v-else @click="$router.push(workbenchLink)">返回工作台</el-button>
     </header>
 
     <template v-if="section === 'workbench'">
@@ -59,19 +59,30 @@
             </el-table>
           </el-tab-pane>
           <el-tab-pane label="定时计划" name="plans">
-            <el-table :data="plans" empty-text="暂无定时计划">
-              <el-table-column label="目标" min-width="200"><template #default="{ row }">
-                <div v-for="target in row.specification.targets" :key="target.repository + target.branch">
-                  {{ repos.find(item => item.id === target.repository)?.repo_name || target.repository }} · {{ target.branch }}
+            <el-table :data="plans" row-key="id" empty-text="暂无定时计划" class="ocr-table"
+                      scrollbar-always-on :scrollbar-tabindex="0">
+              <el-table-column label="目标" min-width="190"><template #default="{ row }">
+                <div v-for="target in row.specification.targets" :key="target.repository + ':' + target.branch" class="ocr-plan-target">
+                  {{ repositoryName(target.repository) }} · {{ target.branch }}
                 </div>
               </template></el-table-column>
-              <el-table-column label="执行时间" min-width="210"><template #default="{ row }">
+              <el-table-column label="执行时间" min-width="200"><template #default="{ row }">
                 {{ row.recurrence.frequency === 'daily' ? '每天' : weekdays[row.recurrence.weekday] }}
                 {{ row.recurrence.time }} · {{ row.recurrence.timezone }}
               </template></el-table-column>
-              <el-table-column label="下次执行" min-width="140"><template #default="{ row }">{{ row.enabled ? date(row.next_runs[0], row.recurrence.timezone) : '已停用' }}</template></el-table-column>
-              <el-table-column label="启用" width="90"><template #default="{ row }">
-                <el-switch :model-value="row.enabled" :aria-label="'启用计划 ' + row.id.slice(0, 8)" @change="setPlan(row, $event)" />
+              <el-table-column label="下次执行" min-width="160"><template #default="{ row }">{{ row.enabled ? date(row.next_runs[0], row.recurrence.timezone) : '已停用' }}</template></el-table-column>
+              <el-table-column label="启用" width="74"><template #default="{ row }">
+                <el-switch :model-value="row.enabled" :disabled="busy" :aria-label="'启用计划 ' + row.id.slice(0, 8)" @change="setPlan(row, $event)" />
+              </template></el-table-column>
+              <el-table-column label="操作" width="152" fixed="right"><template #default="{ row }">
+                <div class="ocr-plan-actions">
+                  <el-button link type="primary" :disabled="busy" @click="go('new', { plan: row.id })">
+                    <Pencil :size="15" aria-hidden="true" /><span>编辑</span>
+                  </el-button>
+                  <el-button link type="danger" :disabled="busy" @click="removePlan(row)">
+                    <Trash2 :size="15" aria-hidden="true" /><span>删除</span>
+                  </el-button>
+                </div>
               </template></el-table-column>
             </el-table>
           </el-tab-pane>
@@ -79,24 +90,29 @@
       </section>
     </template>
 
+    <section v-else-if="section === 'new' && editingPlanId && !editPlan" class="glass-card ocr-card">
+      <el-alert v-if="planLoadError" :title="planLoadError" type="error" :closable="false" />
+      <el-skeleton v-else :rows="4" animated />
+    </section>
+
     <template v-else-if="section === 'new'">
       <div class="ocr-columns">
         <section class="glass-card ocr-card">
           <h2>仓库与分支</h2>
           <el-form label-position="top">
             <el-form-item label="Gitea 实例">
-              <el-select v-model="instance" placeholder="选择 Gitea 实例" aria-label="选择 Gitea 实例" @change="selected = []; invalidate()">
+              <el-select v-model="instance" placeholder="选择 Gitea 实例" aria-label="选择 Gitea 实例" @change="changeInstance">
                 <el-option v-for="row in servers" :key="row.id" :label="row.name" :value="row.id" />
               </el-select>
             </el-form-item>
             <el-form-item label="仓库">
               <el-select v-model="selected" multiple filterable placeholder="选择已启用的仓库" aria-label="选择仓库" @change="loadBranches">
-                <el-option v-for="row in repos.filter(item => item.server_id === instance && item.enabled)" :key="row.id" :label="row.repo_name" :value="row.id" />
+                <el-option v-for="row in repositoryOptions" :key="row.id" :label="row.repo_name" :value="row.id" />
               </el-select>
             </el-form-item>
-            <el-form-item v-for="id in selected" :key="id" :label="repos.find(row => row.id === id)?.repo_name + ' 的分支'">
+            <el-form-item v-for="id in selected" :key="id" :label="repositoryName(id) + ' 的分支'">
               <el-select v-model="branches[id]" multiple filterable aria-label="选择分支" placeholder="选择分支" @change="invalidate">
-                <el-option v-for="name in branchOptions[id] || []" :key="name" :label="name" :value="name" />
+                <el-option v-for="name in branchesFor(id)" :key="name" :label="name" :value="name" />
               </el-select>
             </el-form-item>
           </el-form>
@@ -140,7 +156,7 @@
               </div>
             </el-form-item>
             <el-form-item label="执行频率">
-              <el-segmented v-model="rule.frequency" :options="frequencies" class="ocr-frequency"
+              <el-segmented v-model="rule.frequency" :options="editingPlanId ? frequencies.slice(1) : frequencies" class="ocr-frequency"
                             aria-label="执行频率" block />
             </el-form-item>
             <template v-if="rule.frequency !== 'manual'">
@@ -334,8 +350,8 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
-import { CalendarDays, Check, CircleAlert, CircleX, Clock3, Coins, Cpu, FileBraces, FileCode, FileText, Layers, Play, RefreshCw, Search, ShieldCheck } from '@lucide/vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { CalendarDays, Check, CircleAlert, CircleX, Clock3, Coins, Cpu, FileBraces, FileCode, FileText, Layers, Pencil, Play, RefreshCw, Search, ShieldCheck, Trash2 } from '@lucide/vue'
 import { api } from '../api'
 import OcrEventTimeline from '../components/OcrEventTimeline.vue'
 import OcrFileScope from '../components/OcrFileScope.vue'
@@ -347,6 +363,10 @@ const route = useRoute(), router = useRouter()
 const urls = '/ai-review/ocr'
 const section = computed(() => route.meta.ocrSection || 'workbench')
 const titles = { workbench: '整仓扫描', new: '扫描配置', models: '模型配置', progress: '扫描进度', report: '扫描报告' }
+const editingPlanId = computed(() => section.value === 'new' && typeof route.query.plan === 'string' ? route.query.plan : '')
+const pageTitle = computed(() => editingPlanId.value ? '编辑定时计划' : titles[section.value])
+const plansLink = { path: home, query: { tab: 'plans' } }
+const workbenchLink = computed(() => editingPlanId.value ? plansLink : home)
 const statuses = { previewing: '预览中', previewed: '待启动', queued: '排队中', running: '扫描中', retry: '等待模型', exporting: '生成报告', complete: '已完成', attention: '待处理', stopping: '正在终止', stopped: '已终止', skipped: '已跳过' }
 const labels = { html: 'HTML', md: 'Markdown', json: 'JSON', txt: 'TXT', sarif: 'SARIF', native: 'OCR 原生 HTML' }
 const formatIcons = { html: FileCode, md: FileText, json: FileBraces, txt: FileText, sarif: ShieldCheck, native: FileCode }
@@ -367,10 +387,12 @@ const connection = ref(''), busy = ref(false), serverClockOffset = ref(0), secon
 const tasks = ref([]), plans = ref([]), repos = ref([]), servers = ref([])
 const listTab = ref('tasks'), search = ref(''), stateFilter = ref('')
 const refreshingWorkbench = ref(false)
-const selected = ref([]), instance = ref(null), branches = reactive({}), branchOptions = reactive({})
+const selected = ref([]), instance = ref(null), branches = ref({}), branchOptions = ref({})
 const mode = ref('inherit'), formats = ref(['html'])
-const rule = reactive({ frequency: 'manual', weekday: 0, time: '09:00', timezone: 'Asia/Shanghai', force: false })
+const defaultRule = { frequency: 'manual', weekday: 0, time: '09:00', timezone: 'Asia/Shanghai', force: false }
+const rule = reactive({ ...defaultRule })
 const nextRuns = ref([]), profileData = ref({}), modelForm = reactive({ api_base_url: '', model: '', api_key: '' })
+const editPlan = ref(null), planLoadError = ref('')
 const modelLimits = reactive({ inherit: null, custom: null })
 const validModelLimit = computed(() => Number.isSafeInteger(modelLimits[mode.value]) && modelLimits[mode.value] > 0)
 const tested = ref(null), previewBatch = ref(''), previewItems = ref([])
@@ -384,8 +406,12 @@ const fileRatio = row => `${usageNumber.format(row.completed)} / ${usageNumber.f
 const percent = row => Math.min(100, Math.floor(100 * row.completed / row.total))
 const profileLabel = name => profileData.value[name]?.model ? ' · ' + profileData.value[name].model : ''
 const scanModelName = source => profileData.value[source.profile]?.model || '尚未配置'
-const targets = computed(() => selected.value.flatMap(repository => (branches[repository] || []).map(branch => ({ repository, branch }))))
-const canSubmit = computed(() => targets.value.length && targets.value.length <= 50 && formats.value.length)
+const repositoryOptions = computed(() => repos.value.filter(row =>
+  (row.server_id === instance.value && row.enabled) || (editingPlanId.value && selected.value.includes(row.id))))
+const targets = computed(() => selected.value.flatMap(repository =>
+  (branches.value[repository] || []).map(branch => ({ repository, branch }))))
+const canSubmit = computed(() => targets.value.length > 0 && targets.value.length <= 50 && formats.value.length > 0
+  && selected.value.every(id => branches.value[id]?.length))
 const previewReady = computed(() => previewItems.value.some(row => row.state === 'previewed') && previewItems.value.every(row => ['previewed','attention'].includes(row.state)))
 const visibleTasks = computed(() => tasks.value.filter(row => (!stateFilter.value || row.state === stateFilter.value) &&
   [row.repository_name, row.branch, row.id].some(value => value.toLowerCase().includes(search.value.toLowerCase()))))
@@ -427,7 +453,13 @@ const reportExports = computed(() => ['md', 'json', 'txt', 'sarif', 'native'].ma
   available: ['md', 'json'].includes(value) || (report.value?.total > 0 && task.value?.formats.includes(value)),
 })))
 const configuration = () => ({ targets: targets.value, mode: mode.value, formats: formats.value })
+const repositoryName = id => repos.value.find(row => row.id === id)?.repo_name || '仓库 ' + id
+const branchesFor = id => [...new Set([...(branchOptions.value[id] || []), ...(branches.value[id] || [])])]
 function invalidate() { previewBatch.value = ''; previewItems.value = [] }
+function changeInstance() {
+  if (!editingPlanId.value) selected.value = []
+  invalidate()
+}
 function toggleFormat(value) {
   formats.value = formats.value.includes(value)
     ? formats.value.filter(format => format !== value)
@@ -436,12 +468,20 @@ function toggleFormat(value) {
 }
 async function loadBranches() {
   invalidate()
-  for (const id of selected.value) {
-    if (branchOptions[id]) continue
-    const { data } = await api.get(urls + '/repositories/' + id + '/branches')
-    branchOptions[id] = data.branches
-    branches[id] = data.default_branch ? [data.default_branch] : []
-  }
+  const epoch = routeEpoch
+  await Promise.all(selected.value.map(async id => {
+    if (branchOptions.value[id] || !repos.value.some(row => row.id === id && row.enabled)) return
+    try {
+      const { data } = await api.get(urls + '/repositories/' + id + '/branches')
+      if (epoch !== routeEpoch || !selected.value.includes(id)) return
+      branchOptions.value[id] = data.branches
+      branches.value[id] ??= data.default_branch ? [data.default_branch] : []
+    } catch (error) {
+      if (epoch === routeEpoch && error.code !== 'ERR_CANCELED') {
+        connection.value = error.response?.data?.error || '无法读取仓库分支'
+      }
+    }
+  }))
 }
 async function action(fn) {
   busy.value = true
@@ -458,14 +498,40 @@ const start = () => action(async () => {
   await go('tasks/' + previewItems.value.find(row => row.state === 'previewed').id)
 })
 const savePlan = () => action(async () => {
-  await api.post(urls + '/plans', { ...configuration(), recurrence: rule })
+  const data = { ...configuration(), recurrence: { ...rule } }
+  if (editPlan.value) {
+    await api.put(urls + '/plans/' + editPlan.value.id, { ...data, updated: editPlan.value.updated })
+  } else {
+    await api.post(urls + '/plans', data)
+  }
   listTab.value = 'plans'
-  await router.push(home)
+  await router.push(plansLink)
   ElMessage.success('定时计划已保存')
 })
 const setPlan = (row, enabled) => action(async () => {
   await api.patch(urls + '/plans/' + row.id, { enabled })
   await refresh()
+})
+const removePlan = row => action(async () => {
+  const { repository, branch } = row.specification.targets[0]
+  const remaining = row.specification.targets.length - 1
+  const target = `${repositoryName(repository)} · ${branch}${remaining ? ' 等 ' + (remaining + 1) + ' 个目标' : ''}`
+  const { frequency, weekday, time, timezone } = row.recurrence
+  const timing = `${frequency === 'daily' ? '每天' : weekdays[weekday]} ${time} · ${timezone}`
+  try {
+    await ElMessageBox.confirm(
+      `删除「${target}」的定时计划（${timing}）？删除后将停止后续调度，已入队或执行过的任务和报告会保留。`,
+      '删除定时计划',
+      { type: 'warning', confirmButtonType: 'danger', confirmButtonText: '删除计划', cancelButtonText: '取消' }
+    )
+  } catch (error) {
+    if (error === 'cancel' || error === 'close') return
+    throw error
+  }
+  await api.delete(urls + '/plans/' + row.id, { params: { updated: row.updated } })
+  await refresh()
+  plans.value = plans.value.filter(plan => plan.id !== row.id)
+  ElMessage.success('定时计划已删除')
 })
 const saveModel = () => action(async () => {
   const source = mode.value
@@ -552,12 +618,27 @@ async function loadPage() {
 }
 async function setup() {
   const epoch = ++routeEpoch
+  const planId = editingPlanId.value
+  if (section.value === 'workbench' && route.query.tab === 'plans') listTab.value = 'plans'
+  editPlan.value = null
+  planLoadError.value = ''
   search.value = ''; task.value = null; report.value = null; timeline.value = []; siblings.value = []; confirmStop.value = false
-  if (section.value === 'new') rule.frequency = route.query.schedule === '1' ? 'daily' : 'manual'
+  if (section.value === 'new') {
+    selected.value = []
+    instance.value = null
+    branches.value = {}
+    branchOptions.value = {}
+    formats.value = ['html']
+    mode.value = 'inherit'
+    Object.assign(rule, defaultRule, { frequency: !planId && route.query.schedule === '1' ? 'daily' : 'manual' })
+    invalidate()
+    if (planId) listTab.value = 'plans'
+  }
   if (['workbench', 'new', 'models'].includes(section.value)) {
     try {
-      const [repositoryData, serverData, profiles] = await Promise.all([
-        api.get('/ai-review/repositories'), api.get('/ai-review/servers'), api.get(urls + '/profiles')
+      const [repositoryData, serverData, profiles, plan] = await Promise.all([
+        api.get('/ai-review/repositories'), api.get('/ai-review/servers'), api.get(urls + '/profiles'),
+        planId ? api.get(urls + '/plans/' + encodeURIComponent(planId), { notifyError: false }) : null
       ])
       if (epoch !== routeEpoch) return
       repos.value = repositoryData.data
@@ -567,18 +648,41 @@ async function setup() {
       modelLimits.custom = profiles.data.custom.max_input_tokens
       instance.value ??= servers.value[0]?.id
       Object.assign(modelForm, { api_base_url: profiles.data.custom.api_base_url, model: profiles.data.custom.model, api_key: '' })
-    } catch (error) { if (epoch === routeEpoch) connection.value = error.response?.data?.error || '无法加载扫描配置' }
+      if (plan) {
+        const spec = plan.data.specification
+        for (const { repository, branch } of spec.targets) {
+          (branches.value[repository] ??= []).push(branch)
+        }
+        selected.value = [...new Set(spec.targets.map(target => target.repository))]
+        instance.value = repos.value.find(row => selected.value.includes(row.id))?.server_id ?? instance.value
+        mode.value = spec.mode
+        formats.value = spec.formats
+        Object.assign(rule, plan.data.recurrence)
+        editPlan.value = plan.data
+        void loadBranches()
+      }
+    } catch (error) {
+      if (epoch === routeEpoch && error.code !== 'ERR_CANCELED') {
+        if (planId) planLoadError.value = error.response?.data?.error || '无法加载定时计划'
+        else connection.value = error.response?.data?.error || '无法加载扫描配置'
+      }
+    }
   }
   await refresh()
 }
 watch(() => [rule.frequency, rule.weekday, rule.time, rule.timezone, rule.force], async () => {
+  const epoch = routeEpoch
   nextRuns.value = []
   if (rule.frequency === 'manual') return
   const configured = { ...rule }
   try {
     const { data } = await api.post(urls + '/plans/preview', configured, { notifyError: false })
-    if (Object.entries(configured).every(([key, value]) => rule[key] === value)) nextRuns.value = data.next_runs
-  } catch { nextRuns.value = [] }
+    if (epoch === routeEpoch && Object.entries(configured).every(([key, value]) => rule[key] === value)) {
+      nextRuns.value = data.next_runs
+    }
+  } catch {
+    // 无法排期时，保留空预览，等待修改定时规则。
+  }
 })
 watch(() => route.fullPath, setup)
 onMounted(() => { setup(); timer = setInterval(() => { seconds.value = Date.now() / 1000; refresh() }, 1000) })
@@ -790,6 +894,11 @@ onUnmounted(() => { ++routeEpoch; clearInterval(timer) })
 .ocr-workbench :deep(.el-table tr.hover-row > td.el-table__cell) { background: #f1f6fd !important; }
 .ocr-workbench :deep(.el-table td.ocr-repository-cell) { color: #162841; font-weight: 700; }
 .ocr-workbench :deep(.el-table td.ocr-numeric-cell) { font-variant-numeric: tabular-nums; }
+.ocr-plan-target { overflow-wrap: anywhere; }
+.ocr-plan-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
+.ocr-plan-actions .el-button { min-height: 28px; margin: 0; }
+.ocr-plan-actions :deep(.el-button > span) { display: inline-flex; align-items: center; gap: 5px; }
+.ocr-plan-actions svg { flex: 0 0 auto; }
 .ocr-table :deep(.el-scrollbar__wrap:focus-visible) { outline: 2px solid #2864ba; outline-offset: -2px; }
 .ocr-table :deep(.el-scrollbar__thumb) { --el-scrollbar-bg-color: #5d7695; --el-scrollbar-opacity: .65; }
 @container (max-width: 490px) {

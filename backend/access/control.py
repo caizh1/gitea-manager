@@ -21,14 +21,14 @@ PLATFORM = {
     'backups': 'retry_transfer cleanup_source_export list_backups create_backup import_backup delete_backup download_backup export_disaster_bundle download_disaster_bundle get_backup_steps',
     'restore': 'list_restore_tasks get_restore_steps execute_restore recover_restore get_verification trigger_verify get_backup_commits',
     'schedule': 'list_schedules create_schedule update_schedule delete_schedule run_schedule get_schedule_logs',
-    'mirror': 'list_mirrors create_mirror update_mirror delete_mirror setup_mirror sync_mirror mirror_status mirror_audit_logs sync_repo',
+    'mirror': 'list_mirrors create_mirror update_mirror delete_mirror setup_mirror sync_mirror mirror_status mirror_audit_logs sync_repo set_repo_target',
     'settings': 'get_settings update_settings',
     'management': 'status public_key fingerprint trust discovery connect reports download_report report_steps',
     'ai_review': 'save_config connection_test progress_assets create_repository remove_repository install_webhook setup_status setup_submit setup_detail setup_resume raw_diagnostics_download clear_source_cache',
     'approval': 'native_governance native_governance_server bundle native_import_preview native_import_apply native_uninstall_bundle',
 }
 ORGANIZATION = {
-    'ocr_scan': 'branches profiles start_preview batch_detail start_batch tasks task_detail stop_task resume_task report download plans plan_times save_plan set_plan',
+    'ocr_scan': 'branches profiles start_preview batch_detail start_batch tasks task_detail stop_task resume_task report download plans plan_detail plan_times save_plan update_plan set_plan delete_plan',
     'access_context': 'context',
     'repository_policies': 'csrf schema servers organizations candidate_users candidate_teams repositories repository_rules templates create_template update_template delete_template verify_template_identities preview_batch apply_batch batches batch_detail',
     'commit_gate': 'list_rules create_rule update_rule delete_rule list_repos apply_gate remove_gate_route test_rule',

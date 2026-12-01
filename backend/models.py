@@ -449,11 +449,24 @@ class MirrorRepoStatus(db.Model):
     source_repo_id = db.Column(db.Integer, default=0)
     target_repo_id = db.Column(db.Integer, default=0)
     remote_name = db.Column(db.String(100), default='')
+    source_path = db.Column(db.String(500), default='')
+    target_path = db.Column(db.String(500), default='')
+    target_path_override = db.Column(db.String(500), default='')
+    target_address = db.Column(db.String(1000), default='')
     status = db.Column(db.String(20), default='pending')
     sync_mode = db.Column(db.String(20), default='')
     last_sync_at = db.Column(db.DateTime, default=None)
     error_msg = db.Column(db.Text, default='')
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
+class MirrorTargetOwner(db.Model):
+    __tablename__ = 'mirror_target_owners'
+
+    target_instance = db.Column(db.String(600), primary_key=True)
+    target_repo_id = db.Column(db.Integer, primary_key=True)
+    source_instance = db.Column(db.String(600), nullable=False)
+    source_repo_id = db.Column(db.Integer, nullable=False)
 
 
 class MirrorAuditLog(db.Model):

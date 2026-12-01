@@ -79,13 +79,13 @@
     <el-dialog append-to-body v-model="showCreateDialog" :title="editingMirror ? '编辑镜像配置' : '新建镜像配置'" width="520px" @close="resetForm">
       <el-form label-width="110px">
         <el-form-item label="源服务器">
-          <el-select v-model="form.source_server_id" placeholder="选择主服务器" style="width:100%" :disabled="!!editingMirror">
+          <el-select v-model="form.source_server_id" placeholder="选择源服务器" style="width:100%" :disabled="!!editingMirror" @change="sourceChanged">
             <el-option v-for="s in primaryServers" :key="s.id" :label="s.name" :value="s.id" />
           </el-select>
         </el-form-item>
         <el-form-item label="目标服务器">
-          <el-select v-model="form.target_server_id" placeholder="选择镜像服务器" style="width:100%" :disabled="!!editingMirror">
-            <el-option v-for="s in nonPrimaryServers" :key="s.id" :label="s.name" :value="s.id" />
+          <el-select v-model="form.target_server_id" placeholder="选择目标服务器" style="width:100%" :disabled="!!editingMirror">
+            <el-option v-for="s in targetServers" :key="s.id" :label="s.name" :value="s.id" />
           </el-select>
         </el-form-item>
         <el-form-item label="镜像模式">
@@ -131,24 +131,22 @@
               </button>
             </div>
             <el-table :data="detailRepos" stripe size="small" class="compact-table" max-height="min(460px, var(--table-max-height))">
-              <el-table-column prop="repo_name" label="仓库" min-width="240" show-overflow-tooltip />
+              <el-table-column prop="source_path" label="源仓库" min-width="190" show-overflow-tooltip />
+              <el-table-column prop="target_path" label="中心仓库路径" min-width="215" show-overflow-tooltip />
               <el-table-column prop="status" label="状态" width="112">
                 <template #default="{ row }">
-                  <el-tag :type="repoStatusType(row.status)" size="small" effect="dark" class="status-tag">{{ repoStatusLabel(row.status) }}</el-tag>
-                </template>
-              </el-table-column>
-              <el-table-column prop="sync_mode" label="模式" width="120">
-                <template #default="{ row }">
-                  {{ row.sync_mode === 'push_mirror' ? 'Push Mirror' : row.sync_mode || '旧配置' }}
+                  <el-tag :type="repoStatusType(row.status)" size="small" effect="light" class="status-tag">{{ repoStatusLabel(row.status) }}</el-tag>
                 </template>
               </el-table-column>
               <el-table-column prop="last_sync_at" label="最后同步" width="170">
                 <template #default="{ row }">{{ fmt(row.last_sync_at) }}</template>
               </el-table-column>
-              <el-table-column prop="error_msg" label="错误" min-width="260" show-overflow-tooltip />
-              <el-table-column label="操作" width="96" align="center">
+              <el-table-column prop="error_msg" label="详情" min-width="210" show-overflow-tooltip />
+              <el-table-column label="操作" width="100" align="center">
                 <template #default="{ row }">
-                  <el-button v-if="row.status === 'failed' && !detailDeprecated" size="small" text type="primary" @click="syncOneRepo(row)">重试</el-button>
+                  <el-button v-if="row.status === 'target_conflict' && !detailDeprecated" size="small" link type="primary"
+                    :disabled="isMirrorRunning(detailMirror)" @click="openTargetDialog(row)">指定路径</el-button>
+                  <el-button v-else-if="row.status === 'failed' && !detailDeprecated" size="small" link type="primary" @click="syncOneRepo(row)">重试</el-button>
                 </template>
               </el-table-column>
             </el-table>
@@ -181,6 +179,25 @@
         </el-tabs>
       </div>
     </el-dialog>
+
+    <el-dialog append-to-body v-model="targetVisible" title="指定中心仓库路径" width="520px"
+      :close-on-click-modal="!targetSaving" :close-on-press-escape="!targetSaving" :show-close="!targetSaving">
+      <el-form v-if="targetRepo" label-position="top" @submit.prevent="saveTargetPath">
+        <el-form-item label="源仓库">
+          <el-input :model-value="targetRepo.source_path" readonly />
+        </el-form-item>
+        <el-alert class="target-conflict-alert" type="warning" :closable="false" show-icon
+          :title="`当前路径冲突：${targetRepo.target_path}`" />
+        <el-form-item label="中心仓库路径" :error="targetError">
+          <el-input v-model="targetPath" placeholder="site-west/team/firmware" maxlength="500" :disabled="targetSaving" />
+          <div class="target-path-help">输入群组/仓库路径，子群组用 / 分隔。</div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button :disabled="targetSaving" @click="targetVisible = false">取消</el-button>
+        <el-button type="primary" :loading="targetSaving" :disabled="!targetPath.trim()" @click="saveTargetPath">保存并同步</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -204,6 +221,11 @@ export default {
     const detailRepos = ref([])
     const auditLogs = ref([])
     const detailTab = ref('repos')
+    const targetVisible = ref(false)
+    const targetRepo = ref(null)
+    const targetPath = ref('')
+    const targetError = ref('')
+    const targetSaving = ref(false)
     let pollTimer = null
 
     const form = ref({
@@ -214,11 +236,15 @@ export default {
     })
 
     const primaryServers = computed(() => servers.value.filter(s => s.role === 'primary'))
-    const nonPrimaryServers = computed(() => servers.value.filter(s => s.role !== 'primary'))
+    const targetServers = computed(() => servers.value.filter(s => s.id !== form.value.source_server_id))
     const detailMirror = computed(() => mirrors.value.find(m => m.id === detailConfigId.value) || null)
 
     function hasRunningMirrors(list = mirrors.value) {
       return list.some(m => m.status === 'syncing')
+    }
+
+    function sourceChanged(id) {
+      if (id === form.value.target_server_id) form.value.target_server_id = null
     }
 
     function syncPolling() {
@@ -344,6 +370,32 @@ export default {
       })
     }
 
+    function openTargetDialog(repo) {
+      targetRepo.value = repo
+      targetPath.value = ''
+      targetError.value = ''
+      targetVisible.value = true
+    }
+
+    async function saveTargetPath() {
+      if (targetSaving.value || !targetRepo.value || !targetPath.value.trim()) return
+      targetSaving.value = true
+      targetError.value = ''
+      try {
+        await api.put(`/mirrors/${detailConfigId.value}/repositories/${targetRepo.value.id}/target`,
+          { target_path: targetPath.value.trim() }, { notifyError: false })
+        targetVisible.value = false
+        ElMessage.success('中心路径已保存，仓库已同步')
+        await load({ silent: true })
+        detailSyncLog.value = mirrorFailureLog(detailMirror.value)
+        refreshDetail({ silent: true })
+      } catch (error) {
+        targetError.value = apiErrorMessage(error, '无法保存中心路径')
+      } finally {
+        targetSaving.value = false
+      }
+    }
+
     function resetForm() {
       editingMirror.value = null
       form.value = { source_server_id: null, target_server_id: null, sync_interval: 30, sync_on_commit: true }
@@ -361,7 +413,7 @@ export default {
       if (status === 'success') return 'success'
       if (status === 'failed') return 'danger'
       if (status === 'syncing') return 'primary'
-      if (status === 'missing_source') return 'warning'
+      if (status === 'missing_source' || status === 'target_conflict') return 'warning'
       return 'info'
     }
 
@@ -371,6 +423,7 @@ export default {
         failed: '失败',
         syncing: '同步中',
         missing_source: '源缺失',
+        target_conflict: '路径冲突',
         pending: '等待中',
       }
       return labels[status] || status
@@ -427,6 +480,8 @@ export default {
         sync_push_mirror: '同步 Push Mirror',
         mark_missing_source: '标记源缺失',
         skip_missing_source: '跳过源缺失',
+        target_conflict: '拦截目标冲突',
+        set_target_path: '指定中心路径',
       }
       return labels[action] || action
     }
@@ -438,10 +493,11 @@ export default {
              auditLogs,
              detailTab, detailMirror,
              detailSyncLog,
-             primaryServers, nonPrimaryServers,
+             primaryServers, targetServers, sourceChanged,
              load, createMirror, updateMirror, editMirror, deleteMirror, doSync, repairMirror,
              showDetail, loadDetailRepo, loadAuditLogs, refreshDetail, syncOneRepo, resetForm, fmt,
              detailDeprecated, mirrorFailureLog, repoStatusType, repoStatusLabel,
+             targetVisible, targetRepo, targetPath, targetError, targetSaving, openTargetDialog, saveTargetPath,
              auditStatusType, auditStatusLabel, actionLabel,
              isMirrorRunning, mirrorProgressPct, mirrorProgressLabel, mirrorProgressDetail, mirrorProgressStatus }
   },
@@ -466,6 +522,8 @@ export default {
 .mirror-info-item { font-size: 13px; color: #6b7280; }
 .mirror-fail { color: #ef4444 !important; font-weight: 600; }
 .mirror-card-actions { display: flex; gap: 8px; }
+.target-conflict-alert { margin-bottom: 18px; }
+.target-path-help { color: #6b7280; font-size: 12px; line-height: 1.5; margin-top: 6px; }
 .mirror-progress {
   margin: 0 0 14px; padding: 10px 12px; border-radius: 10px;
   background: rgba(255,255,255,0.52); border: 1px solid rgba(0,122,255,0.12);
